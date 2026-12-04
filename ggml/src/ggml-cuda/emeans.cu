@@ -50,6 +50,7 @@ enum EmFormat : uint32_t {
     EM_FMT_EM1D_Q3_G64   = 4,
     EM_FMT_EM2D_K32_G128 = 5,
     EM_FMT_EM2D_K16_G128 = 6,
+    EM_FMT_EM2D_K8_G128  = 7,
 };
 
 struct EmPlane {
@@ -62,6 +63,7 @@ struct EmTensor {
     std::string name;
     uint32_t fmt = 0;
     bool is_w13 = false;
+    bool hadamard = false;
     std::vector<int64_t> shape;
     std::unordered_map<std::string, EmPlane> planes;
 
@@ -178,6 +180,10 @@ static bool em_parse_manifest(const std::string & json, std::unordered_map<std::
                 uint64_t v = 0;
                 if (!em_parse_u64(s, n, i, v)) return false;
                 t.fmt = (uint32_t)v;
+            } else if (key == "hadamard") {
+                uint64_t v = 0;
+                if (!em_parse_u64(s, n, i, v)) return false;
+                t.hadamard = (v != 0);
             } else if (key == "shape") {
                 em_skip_ws(s, n, i);
                 if (i >= n || s[i] != '[') return false;
@@ -542,9 +548,10 @@ void * ggml_cuda_emeans_bind_tensor(const char * gguf_name, int64_t ne0, int64_t
     if (it == st.tensors.end()) return nullptr;
     const EmTensor & em = it->second;
 
-    // Only bind quantized formats (EM1D_Q4_G64, EM1D_Q3_G64, EM2D_K32_G128, EM2D_K16_G128)
+    // Only bind quantized formats (EM1D_Q4_G64, EM1D_Q3_G64, EM2D_K32_G128, EM2D_K16_G128, EM2D_K8_G128)
     if (em.fmt != EM_FMT_EM1D_Q4_G64 && em.fmt != EM_FMT_EM1D_Q3_G64 &&
-        em.fmt != EM_FMT_EM2D_K32_G128 && em.fmt != EM_FMT_EM2D_K16_G128) {
+        em.fmt != EM_FMT_EM2D_K32_G128 && em.fmt != EM_FMT_EM2D_K16_G128 &&
+        em.fmt != EM_FMT_EM2D_K8_G128) {
         return nullptr;
     }
     // 2D matmul path only implements EM1D_Q4_G64
@@ -564,27 +571,39 @@ void * ggml_cuda_emeans_bind_tensor(const char * gguf_name, int64_t ne0, int64_t
         auto pit = em.planes.find(pname);
         return pit != em.planes.end() && pit->second.d_ptr != nullptr && pit->second.nbytes >= min_bytes;
     };
-    const uint64_t n_rows_total = (uint64_t)ne1 * (uint64_t)ne2;
+    const bool has_remap = (em.shape.size() == 3 && em.plane("remap") != nullptr);
+    const int64_t eff_ne2 = has_remap ? em.shape[0] : ne2;
+    if (has_remap && (eff_ne2 <= 0 || eff_ne2 > ne2 || !has_plane("remap", (uint64_t)ne2 * sizeof(int32_t)))) {
+        fprintf(stderr, "[emeans] WARN: invalid remap plane for %s (eff_ne2=%lld, ne2=%lld)\n",
+                gguf_name, (long long)eff_ne2, (long long)ne2);
+        return nullptr;
+    }
+    const uint64_t n_rows_total = (uint64_t)ne1 * (uint64_t)eff_ne2;
     const uint64_t k_u64 = (uint64_t)ne0;
     bool planes_ok = false;
     if (em.fmt == EM_FMT_EM1D_Q4_G64) {
         planes_ok = has_plane("lo4", n_rows_total * (k_u64 / 2)) &&
                     has_plane("scales", n_rows_total * (k_u64 / 64) * 2) &&
-                    has_plane("lut", (uint64_t)ne2 * 16 * 2);
+                    has_plane("lut", (uint64_t)eff_ne2 * 16 * 2);
     } else if (em.fmt == EM_FMT_EM1D_Q3_G64) {
         planes_ok = has_plane("lo2", n_rows_total * (k_u64 / 4)) &&
                     has_plane("hi1", n_rows_total * (k_u64 / 8)) &&
                     has_plane("scales", n_rows_total * (k_u64 / 64) * 2) &&
-                    has_plane("lut", (uint64_t)ne2 * 8 * 2);
+                    has_plane("lut", (uint64_t)eff_ne2 * 8 * 2);
     } else if (em.fmt == EM_FMT_EM2D_K32_G128) {
         planes_ok = has_plane("lo4", n_rows_total * (k_u64 / 4)) &&
                     has_plane("hi1", n_rows_total * (k_u64 / 16)) &&
                     has_plane("scales", n_rows_total * (k_u64 / 128) * 2) &&
-                    has_plane("lut", (uint64_t)ne2 * 32 * 4);
+                    has_plane("lut", (uint64_t)eff_ne2 * 32 * 4);
     } else if (em.fmt == EM_FMT_EM2D_K16_G128) {
         planes_ok = has_plane("lo4", n_rows_total * (k_u64 / 4)) &&
                     has_plane("scales", n_rows_total * (k_u64 / 128) * 2) &&
-                    has_plane("lut", (uint64_t)ne2 * 16 * 4);
+                    has_plane("lut", (uint64_t)eff_ne2 * 16 * 4);
+    } else if (em.fmt == EM_FMT_EM2D_K8_G128) {
+        planes_ok = has_plane("lo2", n_rows_total * (k_u64 / 8)) &&
+                    has_plane("hi1", n_rows_total * (k_u64 / 16)) &&
+                    has_plane("scales", n_rows_total * (k_u64 / 128) * 2) &&
+                    has_plane("lut", (uint64_t)eff_ne2 * 8 * 4);
     }
     if (!planes_ok) {
         fprintf(stderr, "[emeans] WARN: missing/truncated planes for %s (fmt=%u)\n", gguf_name, em.fmt);
@@ -599,7 +618,7 @@ void * ggml_cuda_emeans_bind_tensor(const char * gguf_name, int64_t ne0, int64_t
             return nullptr;
         }
     } else if (em.shape.size() == 3) {
-        if (em.shape[0] != ne2 || em.shape[1] != ne1 || em.shape[2] != ne0) {
+        if ((!has_remap && em.shape[0] != ne2) || em.shape[1] != ne1 || em.shape[2] != ne0) {
             fprintf(stderr, "[emeans] WARN: shape mismatch for %s: ggml=[%lld,%lld,%lld] vs emns=[%lld,%lld,%lld]\n",
                     gguf_name, (long long)ne0, (long long)ne1, (long long)ne2,
                     (long long)em.shape[0], (long long)em.shape[1], (long long)em.shape[2]);
@@ -871,6 +890,36 @@ __global__ void em_f32_to_f16_moe_kernel(
     if (k < K && s < ne11 && t < n_tokens) {
         dst[((size_t)t * ne11 + s) * K + k] = __float2half(src[(size_t)t * nb2_f32 + (size_t)s * nb1_f32 + k]);
     }
+}
+
+// --- Fused Group-128 normalized Walsh-Hadamard Transform + F32 -> FP16 ---
+__global__ void em_f32_wht128_to_f16_moe_kernel(
+    const float * __restrict__ src,
+    __half * __restrict__ dst,
+    int K, int ne11, int n_tokens, int64_t nb1_f32, int64_t nb2_f32)
+{
+    __shared__ float smem[128];
+    const int tid = threadIdx.x;
+    const int g   = blockIdx.x;
+    const int s   = blockIdx.y;
+    const int t   = blockIdx.z;
+    const int k   = g * 128 + tid;
+    if (s >= ne11 || t >= n_tokens || k >= K) return;
+
+    float v = src[(size_t)t * nb2_f32 + (size_t)s * nb1_f32 + k];
+    smem[tid] = v;
+    __syncthreads();
+
+    #pragma unroll
+    for (int step = 1; step < 128; step <<= 1) {
+        const float other = smem[tid ^ step];
+        __syncthreads();
+        v = (tid & step) ? (other - v) : (v + other);
+        smem[tid] = v;
+        __syncthreads();
+    }
+
+    dst[((size_t)t * ne11 + s) * K + k] = __float2half(v * 0.08838834764831845f);
 }
 
 // --- 1. EM1D_Q4_G64 GEMV (batched B >= 1, R_PER_WAVE=1, 346.1 GB/s @ B=1, 0 spills) ---
@@ -1154,6 +1203,7 @@ void em_gemv_q3_g64_moe_kernel(
     }
 }
 
+
 // --- 3. EM2D_K32_G128 MoE GEMV (R_PER_WAVE=1, 288.1 GB/s @ B=1, 0 spills) ---
 __global__ EM_LAUNCH_BOUNDS_GEMV
 void em_gemv_2d_k32_g128_moe_kernel(
@@ -1233,6 +1283,7 @@ void em_gemv_2d_k32_g128_moe_kernel(
     }
 }
 
+
 // --- 3b. EM2D_K16_G128 MoE GEMV (2.125 bpw, NO hi1 plane, 8 GB tier) ---
 __global__ EM_LAUNCH_BOUNDS_GEMV
 void em_gemv_2d_k16_g128_moe_kernel(
@@ -1291,6 +1342,83 @@ void em_gemv_2d_k16_g128_moe_kernel(
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint32_t idx = (lo_w >> (lo_shift_base + p * 4)) & 0xFu;
+                gacc = em_gacc_fdot2(EM_SHFL(my_lut, idx, 32), xv[p], gacc);
+            }
+        }
+        acc = fmaf(em_gacc_to_f32(gacc), sc_row, acc);
+    }
+
+    if (row < N) {
+        float s = em_wave32_sum(acc);
+        if (lane == 0) {
+            const int out_row = is_w13 ? ((row & 1) ? ((N >> 1) + (row >> 1)) : (row >> 1)) : row;
+            y_all[(size_t)tok * y_nb2_f32 + (size_t)slot * y_nb1_f32 + out_row] = s;
+        }
+    }
+}
+
+// --- 3c. EM2D_K8_G128 MoE GEMV (1.625 bpw, lo2 + hi1 + 8x half2 LUT) ---
+__global__ EM_LAUNCH_BOUNDS_GEMV
+void em_gemv_2d_k8_g128_moe_kernel(
+    const uint32_t * __restrict__ lo2_all,
+    const uint16_t * __restrict__ hi1_all,
+    const __half   * __restrict__ scales_all,
+    const uint32_t * __restrict__ lut_h2_all,
+    const int32_t  * __restrict__ ids,
+    const uint32_t * __restrict__ x_h2_all,
+    float          * __restrict__ y_all,
+    int N, int K, int ne11, int is_w13, int64_t ids_nb1_i32, int64_t y_nb1_f32, int64_t y_nb2_f32)
+{
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = blockIdx.y;
+    const int tok  = blockIdx.z;
+    const int e    = ids[(size_t)tok * ids_nb1_i32 + slot];
+
+    const uint32_t my_lut = lut_h2_all[(size_t)e * 8 + (lane & 7)];
+
+    const int row       = blockIdx.x * 8 + wave_id;
+    const int stride_c  = K >> 5;
+    const int stride_sc = K >> 7;
+    const int n_iters   = (stride_c + 31) >> 5;
+
+    const size_t exp_c_off  = (size_t)e * N * stride_c;
+    const size_t exp_sc_off = (size_t)e * N * stride_sc;
+    const uint32_t * lo2_u1  = lo2_all + exp_c_off;
+    const uint16_t * hi1_u16 = hi1_all + exp_c_off;
+    const __half   * sc_ptr  = scales_all + exp_sc_off;
+
+    const int x_slot = (ne11 == 1) ? 0 : slot;
+    const uint4 * x_u4 = reinterpret_cast<const uint4 *>(x_h2_all + ((size_t)tok * ne11 + x_slot) * (K >> 1));
+
+    float acc = 0.0f;
+    for (int it = 0; it < n_iters; ++it) {
+        const int c = (it << 5) + lane;
+        const bool valid = (c < stride_c);
+        const int g  = c >> 2;
+        const int xb = c << 2;
+
+        uint32_t lo_row = 0u;
+        uint32_t hi_row = 0u;
+        float    sc_row = 0.0f;
+        if (valid && row < N) {
+            const size_t idx_c = (size_t)row * stride_c + c;
+            lo_row = lo2_u1[idx_c];
+            hi_row = (uint32_t)hi1_u16[idx_c];
+            sc_row = __half2float(sc_ptr[(size_t)row * stride_sc + g]);
+        }
+
+        em_gacc_t gacc = em_gacc_zero();
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint4 xw = valid ? x_u4[xb + w] : make_uint4(0, 0, 0, 0);
+            const uint32_t xv[4] = {xw.x, xw.y, xw.z, xw.w};
+            const int lo_shift_base = w * 8;
+            const int hi_shift_base = w * 4;
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const uint32_t idx = ((lo_row >> (lo_shift_base + p * 2)) & 0x3u) | (((hi_row >> (hi_shift_base + p)) & 0x1u) << 2);
                 gacc = em_gacc_fdot2(EM_SHFL(my_lut, idx, 32), xv[p], gacc);
             }
         }
@@ -2277,6 +2405,216 @@ bool ggml_cuda_emeans_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
     return true;
 }
 
+__global__ void em_remap_ids_kernel(
+    const int32_t * __restrict__ ids_in,
+    const int32_t * __restrict__ remap,
+    int32_t * __restrict__ ids_out,
+    int n_tokens, int n_used, int64_t ids_nb1_i32, int n_orig_experts, int n_eff_experts)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = n_tokens * n_used;
+    if (idx >= total) return;
+    const int tok = idx / n_used;
+    const int s   = idx % n_used;
+    int e = ids_in[(size_t)tok * ids_nb1_i32 + s];
+    if (e < 0 || e >= n_orig_experts) e = 0;
+    int r = remap[e];
+    if (r < 0 || r >= n_eff_experts) r = 0;
+    ids_out[idx] = r;
+}
+
+struct EmExpertProfiler {
+    std::mutex mtx;
+    bool initialized = false;
+    std::string out_path;
+    uint64_t total_calls = 0;
+    struct Bucket {
+        uint64_t tokens = 0;
+        uint64_t counts[256] = {0};
+        uint64_t top1[256] = {0};
+        uint64_t rank_score[256] = {0};
+    };
+    std::unordered_map<std::string, Bucket> buckets;
+    std::unordered_map<int, uint64_t> layer_calls;
+
+    void flush_locked() {
+        if (out_path.empty()) return;
+        std::string tmp = out_path + ".tmp";
+        FILE * fp = fopen(tmp.c_str(), "wb");
+        if (!fp) return;
+        fprintf(fp, "{\n  \"total_w13_calls\": %llu,\n  \"buckets\": {\n", (unsigned long long)total_calls);
+        size_t bi = 0;
+        for (const auto & kv : buckets) {
+            const auto & b = kv.second;
+            fprintf(fp, "    \"%s\": {\"tokens\": %llu, \"counts\": [", kv.first.c_str(), (unsigned long long)b.tokens);
+            for (int e = 0; e < 128; ++e) fprintf(fp, "%s%llu", e ? "," : "", (unsigned long long)b.counts[e]);
+            fprintf(fp, "], \"top1\": [");
+            for (int e = 0; e < 128; ++e) fprintf(fp, "%s%llu", e ? "," : "", (unsigned long long)b.top1[e]);
+            fprintf(fp, "], \"rank_score\": [");
+            for (int e = 0; e < 128; ++e) fprintf(fp, "%s%llu", e ? "," : "", (unsigned long long)b.rank_score[e]);
+            fprintf(fp, "]}%s\n", (++bi < buckets.size()) ? "," : "");
+        }
+        fprintf(fp, "  }\n}\n");
+        fclose(fp);
+        remove(out_path.c_str());
+        rename(tmp.c_str(), out_path.c_str());
+    }
+
+    void record(const EmTensor * em, const int32_t * d_ids, int n_tokens, int n_used, int64_t ids_nb1_i32, hipStream_t stream) {
+        if (!em || em->name.find("w13_weight") == std::string::npos) return;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!initialized) {
+            initialized = true;
+            const char * env = getenv("EMEANS_PROFILE_EXPERTS");
+            if (env && env[0]) out_path = env;
+        }
+        if (out_path.empty()) return;
+        // Parse layer number from model.llm.layers.<L>.mlp.experts.w13_weight
+        int layer = -1;
+        size_t pos = em->name.find("layers.");
+        if (pos != std::string::npos) layer = atoi(em->name.c_str() + pos + 7);
+        if (layer < 0 || layer > 63) return;
+        uint64_t cidx = layer_calls[layer]++;
+        int pass = (layer >= 6 && layer <= 17) ? (int)(cidx % 3) : 0;
+        char key[64];
+        snprintf(key, sizeof(key), "L%02d_p%d", layer, pass);
+
+        const size_t total_elems = (size_t)(n_tokens - 1) * (size_t)ids_nb1_i32 + (size_t)n_used;
+        std::vector<int32_t> h_ids(total_elems);
+        hipStreamSynchronize(stream);
+        hipMemcpy(h_ids.data(), d_ids, total_elems * sizeof(int32_t), hipMemcpyDeviceToHost);
+
+        auto & b = buckets[key];
+        b.tokens += (uint64_t)n_tokens;
+        for (int t = 0; t < n_tokens; ++t) {
+            const int32_t * row = h_ids.data() + (size_t)t * (size_t)ids_nb1_i32;
+            for (int s = 0; s < n_used; ++s) {
+                int e = row[s];
+                if (e >= 0 && e < 256) {
+                    b.counts[e]++;
+                    if (s == 0) b.top1[e]++;
+                    b.rank_score[e] += (uint64_t)(n_used - s);
+                }
+            }
+        }
+        total_calls++;
+        if ((total_calls % 48) == 0) {
+            flush_locked();
+        }
+    }
+};
+
+struct EmHessianProfiler {
+    std::mutex mtx;
+    bool initialized = false;
+    std::string out_path;
+    uint64_t total_calls = 0;
+    struct Entry {
+        uint64_t n = 0;
+        std::vector<double> h_raw;
+        std::vector<double> h_wht;
+    };
+    std::unordered_map<std::string, Entry> tensors;
+
+    static void wht128_cpu(float * v) {
+        for (int step = 1; step < 128; step <<= 1) {
+            for (int i = 0; i < 128; i += (step << 1)) {
+                for (int j = 0; j < step; ++j) {
+                    float a = v[i + j];
+                    float b = v[i + j + step];
+                    v[i + j]        = a + b;
+                    v[i + j + step] = a - b;
+                }
+            }
+        }
+        const float inv = 0.08838834764831845f;
+        for (int i = 0; i < 128; ++i) v[i] *= inv;
+    }
+
+    void flush_locked() {
+        if (out_path.empty() || tensors.empty()) return;
+        std::string tmp = out_path + ".tmp";
+        FILE * fp = fopen(tmp.c_str(), "wb");
+        if (!fp) return;
+        fprintf(fp, "{\n  \"total_calls\": %llu,\n  \"tensors\": {\n", (unsigned long long)total_calls);
+        size_t ti = 0;
+        for (const auto & kv : tensors) {
+            const auto & e = kv.second;
+            const double inv_n = (e.n > 0) ? (1.0 / (double)e.n) : 1.0;
+            fprintf(fp, "    \"%s\": {\"n\": %llu, \"h_raw\": [", kv.first.c_str(), (unsigned long long)e.n);
+            for (size_t k = 0; k < e.h_raw.size(); ++k) fprintf(fp, "%s%.6g", k ? "," : "", e.h_raw[k] * inv_n);
+            fprintf(fp, "], \"h_wht\": [");
+            for (size_t k = 0; k < e.h_wht.size(); ++k) fprintf(fp, "%s%.6g", k ? "," : "", e.h_wht[k] * inv_n);
+            fprintf(fp, "]}%s\n", (++ti < tensors.size()) ? "," : "");
+        }
+        fprintf(fp, "  }\n}\n");
+        fclose(fp);
+        remove(out_path.c_str());
+        rename(tmp.c_str(), out_path.c_str());
+    }
+
+    ~EmHessianProfiler() {
+        std::lock_guard<std::mutex> lock(mtx);
+        flush_locked();
+    }
+
+    void record(const EmTensor * em, const float * d_src, int K, int ne11, int n_tokens,
+                int64_t x_nb1_f32, int64_t x_nb2_f32, hipStream_t stream) {
+        if (!em || (K % 128) != 0) return;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!initialized) {
+            initialized = true;
+            const char * env = getenv("EMEANS_PROFILE_HESSIAN");
+            if (env && env[0]) out_path = env;
+        }
+        if (out_path.empty()) return;
+
+        const size_t total_elems = (size_t)(n_tokens - 1) * (size_t)x_nb2_f32 +
+                                   (size_t)(ne11 - 1) * (size_t)x_nb1_f32 + (size_t)K;
+        std::vector<float> h_x(total_elems);
+        hipStreamSynchronize(stream);
+        hipMemcpy(h_x.data(), d_src, total_elems * sizeof(float), hipMemcpyDeviceToHost);
+
+        auto & ent = tensors[em->name];
+        if (ent.h_raw.size() != (size_t)K) {
+            ent.h_raw.assign((size_t)K, 0.0);
+            ent.h_wht.assign((size_t)K, 0.0);
+        }
+        float buf[128];
+        for (int t = 0; t < n_tokens; ++t) {
+            for (int s = 0; s < ne11; ++s) {
+                const float * row = h_x.data() + (size_t)t * (size_t)x_nb2_f32 + (size_t)s * (size_t)x_nb1_f32;
+                for (int g = 0; g < K; g += 128) {
+                    for (int j = 0; j < 128; ++j) {
+                        float v = row[g + j];
+                        ent.h_raw[g + j] += (double)v * (double)v;
+                        buf[j] = v;
+                    }
+                    wht128_cpu(buf);
+                    for (int j = 0; j < 128; ++j) {
+                        ent.h_wht[g + j] += (double)buf[j] * (double)buf[j];
+                    }
+                }
+                ent.n++;
+            }
+        }
+        total_calls++;
+        if ((total_calls % 96) == 0) {
+            flush_locked();
+        }
+    }
+};
+
+static EmHessianProfiler & em_hessian_profiler() {
+    static EmHessianProfiler p;
+    return p;
+}
+
+static EmExpertProfiler & em_profiler() {
+    static EmExpertProfiler p;
+    return p;
+}
+
 bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const EmTensor * em = emns_lookup(src0);
@@ -2288,20 +2626,44 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
 
     const int K         = (int)src0->ne[0];
     const int N         = (int)src0->ne[1];
-    const int n_experts = (int)src0->ne[2];
+    const int n_orig_experts = (int)src0->ne[2];
+    const bool has_remap = (em->plane("remap") != nullptr);
+    const int n_experts = has_remap ? (int)em->shape[0] : n_orig_experts;
     const int ne11      = (int)src1->ne[1];
     const int n_used    = (int)ids->ne[0];
     const int n_tokens  = (int)ids->ne[1];
     const int64_t x_nb1_f32   = src1->nb[1] / sizeof(float);
     const int64_t x_nb2_f32   = src1->nb[2] / sizeof(float);
-    const int64_t ids_nb1_i32 = ids->nb[1]  / sizeof(int32_t);
+    int64_t ids_nb1_i32       = ids->nb[1]  / sizeof(int32_t);
     const int64_t y_nb1_f32   = dst->nb[1]  / sizeof(float);
     const int64_t y_nb2_f32   = dst->nb[2]  / sizeof(float);
     hipStream_t stream = ctx.stream();
 
-    // Cast src1 (F32) -> contiguous FP16 once
+    // Optional live expert utilization & Hessian imatrix profiling (zero overhead when env unset)
+    em_profiler().record(em, (const int32_t *)ids->data, n_tokens, n_used, ids_nb1_i32, stream);
+    em_hessian_profiler().record(em, (const float *)src1->data, K, ne11, n_tokens, x_nb1_f32, x_nb2_f32, stream);
+
+    const int32_t * ids_ptr = (const int32_t *)ids->data;
+    ggml_cuda_pool_alloc<int32_t> d_remapped_ids(ctx.pool(), has_remap ? (size_t)n_tokens * n_used : 0);
+    if (has_remap) {
+        const int total = n_tokens * n_used;
+        em_remap_ids_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+            (const int32_t *)ids->data,
+            em->ptr<int32_t>("remap"),
+            d_remapped_ids.get(),
+            n_tokens, n_used, ids_nb1_i32, n_orig_experts, n_experts);
+        ids_ptr = d_remapped_ids.get();
+        ids_nb1_i32 = n_used;
+    }
+
+    // Cast src1 (F32) -> contiguous FP16 once (with optional Group-128 Hadamard rotation)
     ggml_cuda_pool_alloc<__half> x_f16(ctx.pool(), (size_t)n_tokens * ne11 * K);
-    {
+    if (em->hadamard && (K % 128 == 0)) {
+        dim3 block(128);
+        dim3 grid(K / 128, ne11, n_tokens);
+        em_f32_wht128_to_f16_moe_kernel<<<grid, block, 0, stream>>>(
+            (const float *)src1->data, x_f16.get(), K, ne11, n_tokens, x_nb1_f32, x_nb2_f32);
+    } else {
         dim3 block(256);
         dim3 grid((K + 255) / 256, ne11, n_tokens);
         em_f32_to_f16_moe_kernel<<<grid, block, 0, stream>>>(
@@ -2319,7 +2681,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                 em->ptr<uint32_t>("hi1"),
                 em->ptr<__half>("scales"),
                 em->ptr<uint16_t>("lut"),
-                (const int32_t *)ids->data,
+                ids_ptr,
                 reinterpret_cast<const uint32_t *>(x_f16.get()),
                 (float *)dst->data,
                 N, K, ne11, em->is_w13 ? 1 : 0, ids_nb1_i32, y_nb1_f32, y_nb2_f32);
@@ -2329,7 +2691,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                 em->ptr<uint16_t>("hi1"),
                 em->ptr<__half>("scales"),
                 em->ptr<uint32_t>("lut"),
-                (const int32_t *)ids->data,
+                ids_ptr,
                 reinterpret_cast<const uint32_t *>(x_f16.get()),
                 (float *)dst->data,
                 N, K, ne11, em->is_w13 ? 1 : 0, ids_nb1_i32, y_nb1_f32, y_nb2_f32);
@@ -2338,7 +2700,17 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                 em->ptr<uint32_t>("lo4"),
                 em->ptr<__half>("scales"),
                 em->ptr<uint32_t>("lut"),
-                (const int32_t *)ids->data,
+                ids_ptr,
+                reinterpret_cast<const uint32_t *>(x_f16.get()),
+                (float *)dst->data,
+                N, K, ne11, em->is_w13 ? 1 : 0, ids_nb1_i32, y_nb1_f32, y_nb2_f32);
+        } else if (em->fmt == EM_FMT_EM2D_K8_G128) {
+            em_gemv_2d_k8_g128_moe_kernel<<<grid, block, 0, stream>>>(
+                em->ptr<uint32_t>("lo2"),
+                em->ptr<uint16_t>("hi1"),
+                em->ptr<__half>("scales"),
+                em->ptr<uint32_t>("lut"),
+                ids_ptr,
                 reinterpret_cast<const uint32_t *>(x_f16.get()),
                 (float *)dst->data,
                 N, K, ne11, em->is_w13 ? 1 : 0, ids_nb1_i32, y_nb1_f32, y_nb2_f32);
@@ -2417,7 +2789,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
     ggml_cuda_pool_alloc<int32_t>  d_num_tiles(ctx.pool(), 1);
 
     em_moe_build_tiles_kernel<<<1, 256, 0, stream>>>(
-        (const int32_t *)ids->data,
+        ids_ptr,
         d_sorted_pairs.get(),
         d_tiles.get(),
         d_num_tiles.get(),
@@ -2461,6 +2833,17 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
             reinterpret_cast<const uint32_t *>(x_f16.get()),
             (float *)dst->data,
             N, K, ne11, em->is_w13 ? 1 : 0, y_nb1_f32, y_nb2_f32);
+    } else if (em->fmt == EM_FMT_EM2D_K8_G128) {
+        dim3 g_k8((N + 7) / 8, n_used, n_tokens);
+        em_gemv_2d_k8_g128_moe_kernel<<<g_k8, block, 0, stream>>>(
+            em->ptr<uint32_t>("lo2"),
+            em->ptr<uint16_t>("hi1"),
+            em->ptr<__half>("scales"),
+            em->ptr<uint32_t>("lut"),
+            ids_ptr,
+            reinterpret_cast<const uint32_t *>(x_f16.get()),
+            (float *)dst->data,
+            N, K, ne11, em->is_w13 ? 1 : 0, ids_nb1_i32, y_nb1_f32, y_nb2_f32);
     } else {
         GGML_ABORT("[emeans] unsupported MoE format %u", em->fmt);
     }

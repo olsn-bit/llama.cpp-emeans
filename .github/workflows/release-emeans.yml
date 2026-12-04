@@ -429,7 +429,7 @@ jobs:
           prerelease: false
           files: release/*
           body: |
-            Prebuilt `llama.cpp` binaries with **e-means (`.emns`)** HIP/CUDA kernels, WMMA prefill, and 4-bit vision loader support.
+            Prebuilt `llama.cpp` binaries with **e-means (`.emns`)** HIP/CUDA kernels (`EM1D_Q4`, `EM1D_Q3`, `EM2D_K32`, `EM2D_K16`, `EM2D_K8`), Hadamard rotation, expert remap, WMMA prefill, and 4-bit vision loader support.
 
             ### Downloads
             - **Windows (NVIDIA CUDA 12.4):** `llama-emeans-${{ steps.tag.outputs.name }}-win-cuda-12.4-x64.zip` *(CUDA runtime DLLs included)*
@@ -438,18 +438,17 @@ jobs:
             - **Linux (Ubuntu AMD ROCm / HIP):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.gz`
 
             ### Quick Start (3 Steps)
-            1. **Download & unzip** the archive for your OS/GPU, plus `Inkling-2-Mini-metadata-stub.gguf` and an `.emns` weight file from [**`olnnn/Inkling-2-Mini-EMEANS` on Hugging Face**](https://huggingface.co/olnnn/Inkling-2-Mini-EMEANS) (`Inkling-2-Mini-3.04bpw.emns` for 12 GB+ VRAM, or `Inkling-2-Mini-2.27bpw.emns` for 8 GB VRAM).
+            1. **Download & unzip** the archive for your OS/GPU, plus `Inkling-2-Mini-metadata-stub.gguf` and an `.emns` quant from [**`olnnn/Inkling-2-Mini-EMEANS` on Hugging Face**](https://huggingface.co/olnnn/Inkling-2-Mini-EMEANS) (`EM-Q2_XXS` `6.33 GB`, `EM-Q2_S` `7.00 GB`, `EM-Q2_L` `8.15 GB`, or `EM-Q3` `9.87 GB`).
             2. **Set `EMEANS_MODEL` and start `llama-server`:**
 
                **Windows PowerShell** *(single-line — paste as-is; use `.\bin\llama-server.exe` on Windows ROCm)*:
                ```powershell
-               $env:EMEANS_MODEL = "Inkling-2-Mini-3.04bpw.emns"
-               .\llama-server.exe -m Inkling-2-Mini-metadata-stub.gguf -a Inkling-2-Mini-EMEANS -ngl 99 -np 1 -c 32768 -ub 128 -fa on -ctk q4_0 -ctv q4_0 --fit off --port 8080
+               $env:EMEANS_MODEL = "Inkling-2-Mini-EM-Q3.emns"; .\llama-server.exe -m Inkling-2-Mini-metadata-stub.gguf -a Inkling-2-Mini-EMEANS -ngl 99 -np 1 -c 32768 -ub 128 -fa on -ctk q4_0 -ctv q4_0 --fit off --port 8080
                ```
 
                **Linux (bash):**
                ```bash
-               export EMEANS_MODEL=Inkling-2-Mini-3.04bpw.emns
+               export EMEANS_MODEL=Inkling-2-Mini-EM-Q3.emns
                ./llama-server -m Inkling-2-Mini-metadata-stub.gguf -a Inkling-2-Mini-EMEANS -ngl 99 -np 1 -c 32768 -ub 128 -fa on -ctk q4_0 -ctv q4_0 --fit off --port 8080
                ```
 
