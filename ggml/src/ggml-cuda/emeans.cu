@@ -22,6 +22,7 @@
 #define hipMemcpy              cudaMemcpy
 #define hipMemcpyHostToDevice  cudaMemcpyHostToDevice
 #define hipMemcpyDeviceToHost  cudaMemcpyDeviceToHost
+#define hipStreamSynchronize   cudaStreamSynchronize
 #define hipGetErrorString      cudaGetErrorString
 #define EM_LAUNCH_BOUNDS       __launch_bounds__(256)
 #define EM_LAUNCH_BOUNDS_GEMV  __launch_bounds__(256)
