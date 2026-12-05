@@ -5761,6 +5761,24 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_I64:
             // nothing to validate
             break;
+        case GGML_TYPE_EM1D_Q4:
+        case GGML_TYPE_EM1D_Q3:
+        case GGML_TYPE_EM2D_K32:
+        case GGML_TYPE_EM2D_K16:
+        case GGML_TYPE_EM2D_K8:
+        case GGML_TYPE_EM1D_Q5:
+        case GGML_TYPE_EM1D_Q6:
+        case GGML_TYPE_EM1D_Q8:
+            {
+                // Planar layout: trailing nb * 2 bytes are fp16 group scales
+                const size_t sc_bytes = nb * sizeof(ggml_fp16_t);
+                const ggml_fp16_t * sc = (const ggml_fp16_t *) ((const uint8_t *) data + (nbytes - sc_bytes));
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(sc[i], i)) {
+                        return false;
+                    }
+                }
+            } break;
         default:
             {
                 fprintf(stderr, "%s: invalid type %d\n", __func__, type);

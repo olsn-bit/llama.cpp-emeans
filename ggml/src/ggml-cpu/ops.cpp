@@ -5552,6 +5552,99 @@ static void ggml_compute_forward_get_rows_f32(
     }
 }
 
+static inline void ggml_emeans_wht128_f32(float * x) {
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + len];
+                x[i + j]       = a + b;
+                x[i + j + len] = a - b;
+            }
+        }
+    }
+    const float inv_sqrt128 = 0.08838834764831845f;
+    for (int i = 0; i < 128; ++i) {
+        x[i] *= inv_sqrt128;
+    }
+}
+
+static void ggml_compute_forward_get_rows_em2d(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int64_t nc = ne00;
+    const int64_t nr = ggml_nelements(src1);
+
+    GGML_ASSERT(nc == 128);
+    GGML_ASSERT(ne0 == nc);
+    GGML_ASSERT(ne02 == ne11);
+    GGML_ASSERT(ggml_nrows(dst) == nr);
+
+    float lut[32];
+    bool hadamard = false;
+    const bool ok = ggml_emeans_cpu_lookup_ple_lut(src0, lut, 16, &hadamard);
+    GGML_ASSERT(ok && "missing registered CPU E-Means PLE LUT");
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t dr  = (nr + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    const bool is_k16 = (src0->type == GGML_TYPE_EM2D_K16);
+
+    for (int64_t i = ir0; i < ir1; ++i) {
+        const int64_t i12 = i / (ne11 * ne10);
+        const int64_t i11 = (i - i12 * ne11 * ne10) / ne10;
+        const int64_t i10 = (i - i12 * ne11 * ne10 - i11 * ne10);
+        const int64_t i01 = *(const int32_t *) ((const char *) src1->data + i10 * nb10 + i11 * nb11 + i12 * nb12);
+
+        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+        const uint8_t * blk = (const uint8_t *) ((const char *) src0->data + i01 * nb01 + i11 * nb02 + i12 * nb03);
+        float * out = (float *) ((char *) dst->data + i10 * nb1 + i11 * nb2 + i12 * nb3);
+
+        if (is_k16) {
+            // Row-interleaved EM2D_K16: 32B lo4 (64 4-bit pair indices) + 2B fp16 scale = 34B
+            ggml_fp16_t sc16;
+            memcpy(&sc16, blk + 32, sizeof(sc16));
+            const float sc = ggml_fp16_to_fp32(sc16);
+            for (int j = 0; j < 32; ++j) {
+                const uint8_t b = blk[j];
+                const int idx0 = b & 0x0F;
+                const int idx1 = b >> 4;
+                out[j * 4 + 0] = lut[idx0 * 2 + 0] * sc;
+                out[j * 4 + 1] = lut[idx0 * 2 + 1] * sc;
+                out[j * 4 + 2] = lut[idx1 * 2 + 0] * sc;
+                out[j * 4 + 3] = lut[idx1 * 2 + 1] * sc;
+            }
+        } else {
+            // Row-interleaved EM2D_K8: 16B lo2 + 8B hi1 (64 3-bit pair indices) + 2B fp16 scale = 26B
+            ggml_fp16_t sc16;
+            memcpy(&sc16, blk + 24, sizeof(sc16));
+            const float sc = ggml_fp16_to_fp32(sc16);
+            const uint8_t * lo2 = blk;
+            const uint8_t * hi1 = blk + 16;
+            for (int p = 0; p < 64; ++p) {
+                const int lo = (lo2[p >> 2] >> ((p & 3) * 2)) & 0x03;
+                const int hi = (hi1[p >> 3] >> (p & 7)) & 0x01;
+                const int idx = lo | (hi << 2);
+                out[p * 2 + 0] = lut[idx * 2 + 0] * sc;
+                out[p * 2 + 1] = lut[idx * 2 + 1] * sc;
+            }
+        }
+        if (hadamard) {
+            ggml_emeans_wht128_f32(out);
+        }
+    }
+}
+
 void ggml_compute_forward_get_rows(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -5559,6 +5652,11 @@ void ggml_compute_forward_get_rows(
     const ggml_tensor * src0 = dst->src[0];
 
     switch (src0->type) {
+        case GGML_TYPE_EM2D_K16:
+        case GGML_TYPE_EM2D_K8:
+            {
+                ggml_compute_forward_get_rows_em2d(params, dst);
+            } break;
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:

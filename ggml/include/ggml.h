@@ -260,8 +260,31 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_EM1D_Q4  = 67, // E-Means 1D Q4 G64  (4.250 bpw, planar lo4 + scales)
+        GGML_TYPE_EM1D_Q3  = 68, // E-Means 1D Q3 G64  (3.250 bpw, planar lo2 + hi1 + scales)
+        GGML_TYPE_EM2D_K32 = 69, // E-Means 2D K32 G128 (2.625 bpw, planar lo4 + hi1 + scales)
+        GGML_TYPE_EM2D_K16 = 70, // E-Means 2D K16 G128 (2.125 bpw, planar lo4 + scales)
+        GGML_TYPE_EM2D_K8  = 71, // E-Means 2D K8  G128 (1.625 bpw, planar lo2 + hi1 + scales)
+        GGML_TYPE_EM1D_Q5  = 72, // E-Means 1D Q5 G64  (5.250 bpw, planar lo4 + hi1 + scales)
+        GGML_TYPE_EM1D_Q6  = 73, // E-Means 1D Q6 G64  (6.250 bpw, planar lo4 + hi2 + scales)
+        GGML_TYPE_EM1D_Q8  = 74, // E-Means 1D Q8 G128 (8.125 bpw, planar q8 + scales, Hadamard, no LUT)
+        GGML_TYPE_COUNT    = 75,
     };
+
+    static inline bool ggml_is_emeans_type(enum ggml_type type) {
+        return type == GGML_TYPE_EM1D_Q4 ||
+               type == GGML_TYPE_EM1D_Q3 ||
+               type == GGML_TYPE_EM2D_K32 ||
+               type == GGML_TYPE_EM2D_K16 ||
+               type == GGML_TYPE_EM2D_K8 ||
+               type == GGML_TYPE_EM1D_Q5 ||
+               type == GGML_TYPE_EM1D_Q6 ||
+               type == GGML_TYPE_EM1D_Q8;
+    }
+
+    // CPU-side registry for host-resident 2D E-Means PLE tables (row-interleaved EM2D_K16 / EM2D_K8 GET_ROWS)
+    GGML_API void ggml_emeans_cpu_register_ple_lut(const void * t, const uint16_t * lut_f16, int n_centroids, bool hadamard);
+    GGML_API bool ggml_emeans_cpu_lookup_ple_lut(const void * t, float * lut_xy_f32_out, int max_centroids, bool * hadamard_out);
 
     // [TAG_GGML_PREC]
     // this enum is used to declare the allowed numerical precision/data-types types that can be used during the compute of an op

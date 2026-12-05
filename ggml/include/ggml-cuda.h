@@ -42,6 +42,19 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
+// e-means packed VRAM weights API
+GGML_BACKEND_API bool ggml_cuda_emeans_init(const char * emns_path);
+GGML_BACKEND_API bool ggml_cuda_emeans_init_extra(const char * emns_path);
+GGML_BACKEND_API ggml_backend_buffer_t ggml_cuda_emeans_get_stub_buffer(ggml_backend_buffer_type_t buft);
+GGML_BACKEND_API void * ggml_cuda_emeans_bind_tensor(const char * gguf_name, int64_t ne0, int64_t ne1, int64_t ne2);
+GGML_BACKEND_API bool ggml_cuda_emeans_is_stub(const void * ptr);
+GGML_BACKEND_API size_t ggml_cuda_emeans_copy_raw_tensor(const char * gguf_name, float * dst_f32, size_t max_elems, int loop_start);
+GGML_BACKEND_API bool ggml_cuda_emeans_register_native(
+        const char * name, int ggml_type_id, const void * data_ptr,
+        int64_t ne0, int64_t ne1, int64_t ne2,
+        const void * lut_ptr, const void * remap_ptr, int64_t n_orig_experts,
+        bool hadamard);
+
 #ifdef  __cplusplus
 }
 #endif

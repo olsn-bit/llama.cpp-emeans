@@ -430,6 +430,22 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    // E-Means types are GPU-only EXCEPT host-resident 2D row-interleaved EM2D_K16 / EM2D_K8 GET_ROWS (for RAM-only PLE)
+    if (ggml_is_emeans_type(op->type)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && ggml_is_emeans_type(op->src[i]->type)) {
+            if (i == 0 && op->op == GGML_OP_GET_ROWS &&
+                (op->src[0]->type == GGML_TYPE_EM2D_K16 || op->src[0]->type == GGML_TYPE_EM2D_K8) &&
+                op->src[0]->ne[0] == 128 && op->src[0]->ne[2] == 1 &&
+                (!op->src[0]->buffer || ggml_backend_buft_is_host(op->src[0]->buffer->buft))) {
+                continue;
+            }
+            return false;
+        }
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {

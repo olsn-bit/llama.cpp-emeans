@@ -960,6 +960,70 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 0,
         .is_quantized             = false,
     },
+    [GGML_TYPE_EM1D_Q4] = {
+        .type_name                = "em1d_q4",
+        .blck_size                = 64,
+        .type_size                = 34, // 32B lo4 + 2B fp16 scale (planar per tensor)
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EM1D_Q3] = {
+        .type_name                = "em1d_q3",
+        .blck_size                = 64,
+        .type_size                = 26, // 16B lo2 + 8B hi1 + 2B fp16 scale (planar per tensor)
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EM2D_K32] = {
+        .type_name                = "em2d_k32",
+        .blck_size                = 128,
+        .type_size                = 42, // 32B lo4 + 8B hi1 + 2B fp16 scale (planar per tensor)
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EM2D_K16] = {
+        .type_name                = "em2d_k16",
+        .blck_size                = 128,
+        .type_size                = 34, // 32B lo4 + 2B fp16 scale (planar per tensor)
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EM2D_K8] = {
+        .type_name                = "em2d_k8",
+        .blck_size                = 128,
+        .type_size                = 26, // 16B lo2 + 8B hi1 + 2B fp16 scale (planar per tensor)
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EM1D_Q5] = {
+        .type_name                = "em1d_q5",
+        .blck_size                = 64,
+        .type_size                = 42, // 32B lo4 + 8B hi1 + 2B fp16 scale (planar per tensor)
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EM1D_Q6] = {
+        .type_name                = "em1d_q6",
+        .blck_size                = 64,
+        .type_size                = 50, // 32B lo4 + 16B hi2 + 2B fp16 scale (planar per tensor)
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EM1D_Q8] = {
+        .type_name                = "em1d_q8",
+        .blck_size                = 128,
+        .type_size                = 130, // 128B q8 + 2B fp16 scale (planar per tensor)
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {
@@ -8430,4 +8494,61 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
     if (p0->poll       != p1->poll       ) return false;
     if (p0->strict_cpu != p1->strict_cpu ) return false;
     return memcmp(p0->cpumask, p1->cpumask, GGML_MAX_N_THREADS) == 0;
+}
+
+// ============================================================================
+// CPU-side E-Means 2D PLE LUT registry (for RAM-only mmap per_layer_token_embd)
+// ============================================================================
+#define GGML_EMEANS_CPU_PLE_MAX 16
+
+struct ggml_emeans_cpu_ple_entry {
+    const void * tensor;
+    int          n_centroids;
+    bool         hadamard;
+    float        lut_xy[64]; // up to 32 2D centroids (x, y)
+};
+
+static struct ggml_emeans_cpu_ple_entry g_emeans_cpu_ple[GGML_EMEANS_CPU_PLE_MAX];
+static int                              g_emeans_cpu_ple_n = 0;
+
+void ggml_emeans_cpu_register_ple_lut(const void * t, const uint16_t * lut_f16, int n_centroids, bool hadamard) {
+    if (!t || !lut_f16 || n_centroids <= 0 || n_centroids > 32) {
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < g_emeans_cpu_ple_n; ++i) {
+        if (g_emeans_cpu_ple[i].tensor == t) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = (g_emeans_cpu_ple_n < GGML_EMEANS_CPU_PLE_MAX) ? g_emeans_cpu_ple_n++ : (GGML_EMEANS_CPU_PLE_MAX - 1);
+    }
+    g_emeans_cpu_ple[slot].tensor      = t;
+    g_emeans_cpu_ple[slot].n_centroids = n_centroids;
+    g_emeans_cpu_ple[slot].hadamard    = hadamard;
+    for (int i = 0; i < n_centroids * 2; ++i) {
+        g_emeans_cpu_ple[slot].lut_xy[i] = GGML_FP16_TO_FP32((ggml_fp16_t) lut_f16[i]);
+    }
+}
+
+bool ggml_emeans_cpu_lookup_ple_lut(const void * t, float * lut_xy_f32_out, int max_centroids, bool * hadamard_out) {
+    if (!t || !lut_xy_f32_out) {
+        return false;
+    }
+    for (int i = 0; i < g_emeans_cpu_ple_n; ++i) {
+        if (g_emeans_cpu_ple[i].tensor == t) {
+            const int n = g_emeans_cpu_ple[i].n_centroids;
+            if (n > max_centroids) {
+                return false;
+            }
+            memcpy(lut_xy_f32_out, g_emeans_cpu_ple[i].lut_xy, (size_t) (n * 2) * sizeof(float));
+            if (hadamard_out) {
+                *hadamard_out = g_emeans_cpu_ple[i].hadamard;
+            }
+            return true;
+        }
+    }
+    return false;
 }

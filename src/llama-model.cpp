@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-emeans-hook.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -39,6 +40,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -2165,6 +2168,115 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    // Register native E-Means tensors (GGML_TYPE_EM*) with GPU backend
+    {
+        bool has_emeans = false;
+        for (auto & [ctx, _] : ctx_bufs) {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (ggml_is_emeans_type(t->type)) {
+                    has_emeans = true;
+                    break;
+                }
+            }
+            if (has_emeans) {
+                break;
+            }
+        }
+
+        if (has_emeans) {
+            auto & em_api = llama_emeans_api::get();
+            if (!em_api.ok_native()) {
+                throw std::runtime_error("model contains native E-Means tensors (GGML_TYPE_EM*), but GPU E-Means backend is unavailable");
+            }
+
+            std::unordered_set<std::string> hadamard_set;
+            if (ml.metadata != nullptr) {
+                const int64_t kid = gguf_find_key(ml.metadata, "emeans.hadamard_tensors");
+                if (kid >= 0 && gguf_get_kv_type(ml.metadata, kid) == GGUF_TYPE_ARRAY &&
+                    gguf_get_arr_type(ml.metadata, kid) == GGUF_TYPE_STRING) {
+                    const size_t n_arr = gguf_get_arr_n(ml.metadata, kid);
+                    for (size_t j = 0; j < n_arr; ++j) {
+                        hadamard_set.emplace(gguf_get_arr_str(ml.metadata, kid, j));
+                    }
+                }
+            }
+
+            std::unordered_map<std::string, const ggml_tensor *> em_aux;
+            for (auto & [ctx, _] : ctx_bufs) {
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                    const std::string tname = ggml_get_name(t);
+                    if (tname.size() > 9 && (tname.compare(tname.size() - 9, 9, ".emns_lut") == 0 ||
+                        (tname.size() > 11 && tname.compare(tname.size() - 11, 11, ".emns_remap") == 0))) {
+                        em_aux[tname] = t;
+                    }
+                }
+            }
+
+            int n_registered = 0;
+            for (auto & [ctx, _] : ctx_bufs) {
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                    if (!ggml_is_emeans_type(t->type)) {
+                        continue;
+                    }
+                    const std::string tname = ggml_get_name(t);
+                    // EM1D_Q8 has no codebook plane, so `.emns_lut` is optional for it.
+                    const ggml_tensor * lut_t = nullptr;
+                    auto it_lut = em_aux.find(tname + ".emns_lut");
+                    if (it_lut != em_aux.end() && it_lut->second->data != nullptr) {
+                        lut_t = it_lut->second;
+                    } else if (t->type != GGML_TYPE_EM1D_Q8) {
+                        throw std::runtime_error(format("native E-Means tensor '%s' missing loaded '%s.emns_lut'", tname.c_str(), tname.c_str()));
+                    }
+                    const ggml_tensor * remap_t = nullptr;
+                    auto it_rm = em_aux.find(tname + ".emns_remap");
+                    if (it_rm != em_aux.end() && it_rm->second->data != nullptr) {
+                        remap_t = it_rm->second;
+                    }
+                    const bool is_hadamard = hadamard_set.count(tname) > 0;
+                    // Host-resident 2D E-Means PLE table (e.g. per_layer_token_embd.weight) runs on CPU GET_ROWS
+                    if ((t->type == GGML_TYPE_EM2D_K16 || t->type == GGML_TYPE_EM2D_K8) &&
+                        t->ne[0] == 128 && t->ne[2] == 1 &&
+                        t->buffer && ggml_backend_buffer_is_host(t->buffer)) {
+                        if (!lut_t || !lut_t->data) {
+                            throw std::runtime_error(format("CPU E-Means PLE tensor '%s' missing '%s.emns_lut'", tname.c_str(), tname.c_str()));
+                        }
+                        const int n_centroids = (t->type == GGML_TYPE_EM2D_K16) ? 16 : 8;
+                        uint16_t lut_host[32];
+                        ggml_backend_tensor_get(lut_t, lut_host, 0, (size_t) (n_centroids * 2) * sizeof(uint16_t));
+                        ggml_emeans_cpu_register_ple_lut(t, lut_host, n_centroids, is_hadamard);
+                        LLAMA_LOG_INFO("%s: [emeans] registered CPU PLE tensor '%s' (%s, %d centroids, hadamard=%d)\n",
+                            __func__, tname.c_str(), ggml_type_name(t->type), n_centroids, is_hadamard ? 1 : 0);
+                        n_registered++;
+                        continue;
+                    }
+                    const int64_t n_orig_experts = remap_t ? remap_t->ne[0] : t->ne[2];
+                    if (!em_api.register_native(
+                            tname.c_str(), (int) t->type, t->data,
+                            t->ne[0], t->ne[1], t->ne[2],
+                            lut_t ? lut_t->data : nullptr,
+                            remap_t ? remap_t->data : nullptr,
+                            n_orig_experts, is_hadamard)) {
+                        throw std::runtime_error(format("failed to register native E-Means tensor '%s'", tname.c_str()));
+                    }
+                    n_registered++;
+                }
+            }
+
+            // the E-Means codebooks carry the weight scales themselves, so no separate scale tensor may be applied
+            for (auto * map : { &w_scales.scale, &w_scales.input_scale }) {
+                for (auto it = map->begin(); it != map->end(); ) {
+                    if (it->first && ggml_is_emeans_type(it->first->type)) {
+                        it = map->erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            LLAMA_LOG_INFO("%s: [emeans] registered %d native GGUF E-Means tensors (%zu Hadamard-rotated)\n",
+                __func__, n_registered, hadamard_set.size());
+        }
+    }
 
     return true;
 }

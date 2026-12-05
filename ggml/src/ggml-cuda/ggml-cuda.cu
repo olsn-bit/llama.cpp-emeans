@@ -26,6 +26,7 @@
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
+#include "ggml-cuda/emeans.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fusion.cuh"
@@ -1779,7 +1780,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
     }
 
     void * ptr = nullptr;
-    cudaError_t err = cudaMallocHost((void **) &ptr, size);
+#ifdef GGML_USE_HIP
+    cudaError_t err = hipHostMalloc((void **) &ptr, size, hipHostMallocMapped);
+#else
+    cudaError_t err = cudaHostAlloc((void **) &ptr, size, cudaHostAllocMapped);
+#endif
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -2216,6 +2221,10 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    if (ggml_cuda_emeans_try_mul_mat(ctx, src0, src1, dst)) {
+        return false;
+    }
+
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }
@@ -2297,6 +2306,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
 static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src0 = dst->src[0];
+    if (ggml_cuda_emeans_has(src0)) {
+        return false;
+    }
     const ggml_tensor * src1 = dst->src[1];
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
@@ -2331,9 +2343,18 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_emeans_try_mul_mat_id(ctx, dst)) {
+        return false;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
+
+    ggml_tensor src0_lru, ids_lru;
+    if (ggml_cuda_std_moe_lru_prepare(ctx, src0, ids, &src0_lru, &ids_lru)) {
+        src0 = &src0_lru;
+        ids  = &ids_lru;
+    }
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
@@ -2596,7 +2617,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_repeat_back(ctx, dst);
             break;
         case GGML_OP_GET_ROWS:
-            ggml_cuda_op_get_rows(ctx, dst);
+            if (!ggml_cuda_emeans_try_get_rows(ctx, dst)) {
+                ggml_cuda_op_get_rows(ctx, dst);
+            }
             break;
         case GGML_OP_GET_ROWS_BACK:
             ggml_cuda_op_get_rows_back(ctx, dst);
@@ -4290,6 +4313,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_BF16:
+                    case GGML_TYPE_EM1D_Q4:
+                    case GGML_TYPE_EM1D_Q3:
+                    case GGML_TYPE_EM2D_K32:
+                    case GGML_TYPE_EM2D_K16:
+                    case GGML_TYPE_EM2D_K8:
+                    case GGML_TYPE_EM1D_Q5:
+                    case GGML_TYPE_EM1D_Q6:
+                    case GGML_TYPE_EM1D_Q8:
                         return true;
                     default:
                         return false;
@@ -4325,6 +4356,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ1_S:
                     case GGML_TYPE_IQ1_M:
                     case GGML_TYPE_IQ4_XS:
+                    case GGML_TYPE_EM1D_Q4:
+                    case GGML_TYPE_EM1D_Q5:
+                    case GGML_TYPE_EM1D_Q6:
+                    case GGML_TYPE_EM1D_Q8:
                         return true;
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:
@@ -4693,13 +4728,22 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
+    // E-Means GPU-LRU expert cache keeps its streamed experts in GPU-mapped pinned host RAM
+    static const bool emeans_host_cache = []() {
+        const char * env = getenv("EMEANS_EXPERT_CACHE_RATIO");
+        if (!env || !env[0]) return false;
+        if (strcmp(env, "auto") == 0 || strcmp(env, "AUTO") == 0) return true;
+        double v = atof(env);
+        return v > 0.0 && v < 1.0;
+    }();
+    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) ||
+        ((integrated || emeans_host_cache) && ggml_backend_buft_is_cuda_host(buft));
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
     switch (op->op) {
         case GGML_OP_GET_ROWS:
-            return 0;
+            return ggml_is_emeans_type(op->src[0]->type) ? 1 : 0;
         case GGML_OP_MUL_MAT:
             return op->ne[1];
         case GGML_OP_MUL_MAT_ID:

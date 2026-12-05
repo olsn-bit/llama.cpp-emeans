@@ -10,6 +10,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
@@ -994,6 +995,12 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
     } else {
         for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
             if ((i < ne.size() && ne[i] != cur->ne[i]) || (i >= ne.size() && cur->ne[i] != 1)) {
+                if (i == 2 && ne.size() >= 3 && ggml_is_emeans_type(cur->type) && cur->ne[2] > 0 && cur->ne[2] < ne[2]) {
+                    const struct ggml_tensor * remap = get_tensor_meta((name + ".emns_remap").c_str());
+                    if (remap != NULL && remap->type == GGML_TYPE_I32 && remap->ne[0] == ne[2]) {
+                        continue;
+                    }
+                }
                 is_ok = false;
                 break;
             }
@@ -1279,6 +1286,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             size_data -= nbytes;
             n_created++;
 
+            // Also account for any sibling E-Means sidecar tensors (.emns_lut / .emns_remap)
+            // so n_created matches the total GGUF tensor count at the end of loading.
+            if (ggml_is_emeans_type(t_meta->type)) {
+                for (const char * suf : { ".emns_lut", ".emns_remap" }) {
+                    const std::string side_name = tn.str() + suf;
+                    if (const auto * side_w = get_weight(side_name.c_str())) {
+                        size_data -= ggml_nbytes(side_w->tensor);
+                        n_created++;
+                    }
+                }
+            }
+
             return nullptr;
         }
 
@@ -1370,7 +1389,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list;
         switch (info.layer) {
             case LLM_TENSOR_LAYER_INPUT:
-                buft_list = buft_list_input;
+                // E-Means embedding tables (GGML_TYPE_EM*) are matmul weights, so they follow the output buffer placement
+                buft_list = ggml_is_emeans_type(t_meta->type) ? buft_list_output : buft_list_input;
                 break;
             case LLM_TENSOR_LAYER_OUTPUT:
                 buft_list = buft_list_output;
@@ -1428,6 +1448,94 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 throw std::runtime_error("no CPU backend found");
             }
             buft = ggml_backend_dev_buffer_type(cpu_dev);
+        }
+
+        // E-Means GPU-LRU dynamic expert cache: stream 3D MoE tensors directly into GPU-mapped pinned host RAM
+        // (zero full-model VRAM allocation at startup — only cache_slots ever live in VRAM!)
+        {
+            static std::once_flag emeans_auto_once;
+            static double emeans_cache_ratio = 0.0;
+            std::call_once(emeans_auto_once, [&]() {
+                const char * env = getenv("EMEANS_EXPERT_CACHE_RATIO");
+                if (!env || !env[0]) return;
+                if (strcmp(env, "auto") == 0 || strcmp(env, "AUTO") == 0) {
+                    if (!buft_dev) return;
+                    size_t free_mem = 0, total_mem = 0;
+                    ggml_backend_dev_memory(buft_dev, &free_mem, &total_mem);
+                    // Optional lab test cap (MiB) to simulate smaller GPUs (e.g. EMEANS_VRAM_CAP_MIB=4500)
+                    const char * cap_env = getenv("EMEANS_VRAM_CAP_MIB");
+                    if (cap_env && cap_env[0]) {
+                        size_t cap_bytes = (size_t)std::strtoull(cap_env, nullptr, 10) * 1024ULL * 1024ULL;
+                        if (cap_bytes > 0 && cap_bytes < free_mem) {
+                            free_mem  = cap_bytes;
+                            total_mem = cap_bytes;
+                        }
+                    }
+                    // Sum exact model & 3D MoE sizes directly from GGUF tensor table (weights_map)
+                    auto is_moe_cacheable = [](const ggml_tensor * wt) -> bool {
+                        if (!wt || wt->ne[2] < 16) return false;
+                        if (ggml_is_emeans_type(wt->type)) return true;
+                        return ggml_is_quantized(wt->type) || wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16;
+                    };
+                    size_t total_model_bytes = 0, moe_bytes = 0;
+                    for (const auto & kv : weights_map) {
+                        // Exclude CPU-only per-layer token embeddings (PLE) from GPU VRAM budget
+                        if (kv.first == "per_layer_token_embd.weight") continue;
+                        const ggml_tensor * wt = kv.second.tensor;
+                        const size_t nb = ggml_nbytes(wt);
+                        total_model_bytes += nb;
+                        if (is_moe_cacheable(wt)) {
+                            moe_bytes += nb;
+                        }
+                    }
+                    const size_t dense_bytes = total_model_bytes - moe_bytes;
+                    // Reserve safe headroom for KV cache + compute buffers + OS compositor
+                    const size_t reserve = std::max((size_t)(1536ULL * 1024 * 1024), total_mem / 5);
+                    if (total_model_bytes + reserve <= free_mem || moe_bytes == 0) {
+                        LLAMA_LOG_INFO("llama_model_loader: [emeans] auto VRAM budget: model=%.0f MiB (dense=%.0f + moe=%.0f) fits in free=%.0f MiB (reserve=%.0f MiB) -> 100%% VRAM (cache OFF)\n",
+                            (double)total_model_bytes / (1024.0 * 1024.0), (double)dense_bytes / (1024.0 * 1024.0),
+                            (double)moe_bytes / (1024.0 * 1024.0), (double)free_mem / (1024.0 * 1024.0), (double)reserve / (1024.0 * 1024.0));
+                        emeans_cache_ratio = 0.0;
+                        return;
+                    }
+                    const double avail_moe = (double)free_mem - (double)reserve - (double)dense_bytes;
+                    double r = (moe_bytes > 0) ? (avail_moe / (double)moe_bytes) : 0.25;
+                    if (r < 0.20) r = 0.20;
+                    if (r > 0.90) r = 0.90;
+                    emeans_cache_ratio = r;
+                    char buf[32];
+                    snprintf(buf, sizeof(buf), "%.3f", r);
+#ifdef _WIN32
+                    _putenv_s("EMEANS_EXPERT_CACHE_RATIO_RESOLVED", buf);
+#else
+                    setenv("EMEANS_EXPERT_CACHE_RATIO_RESOLVED", buf, 1);
+#endif
+                    LLAMA_LOG_INFO("llama_model_loader: [emeans] auto VRAM budget: model=%.0f MiB (dense=%.0f + moe=%.0f), free=%.0f MiB, reserve=%.0f MiB -> GPU-LRU ratio=%.3f\n",
+                        (double)total_model_bytes / (1024.0 * 1024.0), (double)dense_bytes / (1024.0 * 1024.0),
+                        (double)moe_bytes / (1024.0 * 1024.0), (double)free_mem / (1024.0 * 1024.0), (double)reserve / (1024.0 * 1024.0), r);
+                } else {
+                    double v = atof(env);
+                    if (v > 0.0 && v < 1.0) {
+                        if (v < 0.10) v = 0.10;
+                        if (v > 0.95) v = 0.95;
+                        emeans_cache_ratio = v;
+                    }
+                }
+            });
+            const bool is_t_moe_cacheable =
+                t_meta->ne[2] >= 16 &&
+                (ggml_is_emeans_type(t_meta->type)
+                    ? true
+                    : (ggml_is_quantized(t_meta->type) || t_meta->type == GGML_TYPE_F16 || t_meta->type == GGML_TYPE_BF16));
+            if (emeans_cache_ratio > 0.0 &&
+                is_t_moe_cacheable &&
+                !ggml_backend_buft_is_host(buft) &&
+                buft_dev != nullptr) {
+                auto * host_buft = ggml_backend_dev_host_buffer_type(buft_dev);
+                if (host_buft != nullptr) {
+                    buft = host_buft;
+                }
+            }
         }
 
         if (buft != buft_list->front().second) {
@@ -1542,6 +1650,29 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         size_data += ggml_nbytes(&t_meta);
     } else {
         n_created++;
+
+        if (ggml_is_emeans_type(t_meta.type)) {
+            // EM1D_Q8 carries no per-expert codebook; its `.emns_lut` tensor is optional.
+            const std::string lut_name = tn.str() + ".emns_lut";
+            const struct ggml_tensor * lut_meta = get_tensor_meta(lut_name.c_str());
+            if (lut_meta == NULL) {
+                if (t_meta.type != GGML_TYPE_EM1D_Q8) {
+                    throw std::runtime_error(format("missing required E-Means codebook tensor '%s'", lut_name.c_str()));
+                }
+            } else {
+                struct ggml_tensor * lut_tensor = ggml_dup_tensor(ctx, lut_meta);
+                ggml_set_name(lut_tensor, lut_name.c_str());
+                n_created++;
+            }
+
+            const std::string remap_name = tn.str() + ".emns_remap";
+            const struct ggml_tensor * remap_meta = get_tensor_meta(remap_name.c_str());
+            if (remap_meta != NULL) {
+                struct ggml_tensor * remap_tensor = ggml_dup_tensor(ctx, remap_meta);
+                ggml_set_name(remap_tensor, remap_name.c_str());
+                n_created++;
+            }
+        }
     }
 
     return tensor;
