@@ -75,7 +75,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
+#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
 
@@ -1788,7 +1788,7 @@ __global__ void em_lru_fill_misses_kernel(
 // ============================================================================
 #if !defined(__HIP_DEVICE_COMPILE__)
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 static inline __attribute__((target("avx2,fma,f16c"))) float em_hsum256(__m256 v) {
     __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     s = _mm_add_ps(s, _mm_movehdup_ps(s));
