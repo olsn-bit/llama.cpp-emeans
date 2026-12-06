@@ -1032,3 +1032,90 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
+
+static __global__ void rms_norm_mul_sigmoid_mul_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        const float * __restrict__ gate,
+        float * __restrict__ dst,
+        int64_t ne0, int64_t ne1, int64_t ne2,
+        int64_t sx1, int64_t sx2, int64_t sx3,
+        int64_t sg1, int64_t sg2, int64_t sg3,
+        float eps) {
+    const int64_t row_idx = blockIdx.x;
+    const int64_t i1 = row_idx % ne1;
+    const int64_t tmp = row_idx / ne1;
+    const int64_t i2 = tmp % ne2;
+    const int64_t i3 = tmp / ne2;
+
+    const float * xr = x    + i3 * sx3 + i2 * sx2 + i1 * sx1;
+    const float * gr = gate + i3 * sg3 + i2 * sg2 + i1 * sg1;
+    float *       dr = dst  + row_idx * ne0;
+
+    float sum = 0.0f;
+    for (int64_t c = threadIdx.x; c < ne0; c += blockDim.x) {
+        const float v = xr[c];
+        sum += v * v;
+    }
+
+    sum = warp_reduce_sum(sum);
+    if (blockDim.x > WARP_SIZE) {
+        __shared__ float smem[32];
+        const int wid  = threadIdx.x / WARP_SIZE;
+        const int lane = threadIdx.x % WARP_SIZE;
+        if (lane == 0) {
+            smem[wid] = sum;
+        }
+        __syncthreads();
+        const int nwarps = blockDim.x / WARP_SIZE;
+        sum = (threadIdx.x < nwarps) ? smem[threadIdx.x] : 0.0f;
+        if (wid == 0) {
+            sum = warp_reduce_sum(sum);
+            if (lane == 0) {
+                smem[0] = sum;
+            }
+        }
+        __syncthreads();
+        sum = smem[0];
+    }
+
+    const float scale = rsqrtf(sum / (float) ne0 + eps);
+    for (int64_t c = threadIdx.x; c < ne0; c += blockDim.x) {
+        const float g = gr[c];
+        const float sig = 1.0f / (1.0f + expf(-g));
+        dr[c] = xr[c] * scale * w[c] * sig;
+    }
+}
+
+void ggml_cuda_op_rms_norm_mul_sigmoid_mul(ggml_backend_cuda_context & ctx,
+                                           ggml_tensor *               rms_node,
+                                           ggml_tensor *               mul_w_node,
+                                           ggml_tensor *               sig_node,
+                                           ggml_tensor *               mul_g_node) {
+    const ggml_tensor * x    = rms_node->src[0];
+    const ggml_tensor * w    = (mul_w_node->src[0] == rms_node) ? mul_w_node->src[1] : mul_w_node->src[0];
+    const ggml_tensor * gate = sig_node->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_node->op_params, sizeof(float));
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && mul_g_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->nb[0] == sizeof(float) && gate->nb[0] == sizeof(float) && ggml_is_contiguous(w) && ggml_is_contiguous(mul_g_node));
+
+    const int64_t ne0   = x->ne[0];
+    const int64_t ne1   = x->ne[1];
+    const int64_t ne2   = x->ne[2];
+    const int64_t nrows = ggml_nrows(x);
+
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    int block = warp_size;
+    if (ne0 > 128) {
+        block = 256;
+    }
+    rms_norm_mul_sigmoid_mul_f32<<<(int) nrows, block, 0, ctx.stream()>>>(
+        (const float *) x->data, (const float *) w->data, (const float *) gate->data, (float *) mul_g_node->data,
+        ne0, ne1, ne2,
+        x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), x->nb[3] / sizeof(float),
+        gate->nb[1] / sizeof(float), gate->nb[2] / sizeof(float), gate->nb[3] / sizeof(float),
+        eps);
+}

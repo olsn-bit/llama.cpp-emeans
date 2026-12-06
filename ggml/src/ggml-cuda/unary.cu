@@ -777,6 +777,70 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     }
 }
 
+/* fused scale + silu: dst = silu(src * s + b) */
+
+static __global__ void scale_silu_f32(const float * __restrict__ src, float * __restrict__ dst,
+        int64_t ne0, int64_t s1, int64_t k, float scale, float bias) {
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const int64_t row = i / ne0;
+    const int64_t col = i - row * ne0;
+    const float x = src[row * s1 + col] * scale + bias;
+    dst[i] = op_silu(x);
+}
+
+void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node) {
+    const ggml_tensor * src = scale_node->src[0];
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && silu_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(src) && ggml_is_contiguous(silu_node));
+
+    const float scale = ggml_get_op_params_f32(scale_node, 0);
+    const float bias  = ggml_get_op_params_f32(scale_node, 1);
+    const int64_t k   = ggml_nelements(silu_node);
+    const int64_t ne0 = src->ne[0];
+    const int64_t s1  = src->nb[1] / sizeof(float);
+
+    const int block = 256;
+    const int num_blocks = (int) ((k + block - 1) / block);
+    scale_silu_f32<<<num_blocks, block, 0, ctx.stream()>>>(
+        (const float *) src->data, (float *) silu_node->data, ne0, s1, k, scale, bias);
+}
+
+/* fused add + softplus + mul: dst[row, col] = softplus(x[row, col] + dt[col]) * a[col] */
+
+static __global__ void add_softplus_mul_f32(
+        const float * __restrict__ x, const float * __restrict__ dt, const float * __restrict__ a,
+        float * __restrict__ dst, int64_t ne0, int64_t sx1, int64_t k) {
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const int64_t row = i / ne0;
+    const int64_t col = i - row * ne0;
+    dst[i] = op_softplus(x[row * sx1 + col] + dt[col]) * a[col];
+}
+
+void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add_node, ggml_tensor * softplus_node, ggml_tensor * mul_node) {
+    const ggml_tensor * x  = (ggml_are_same_shape(add_node, add_node->src[0])) ? add_node->src[0] : add_node->src[1];
+    const ggml_tensor * dt = (x == add_node->src[0]) ? add_node->src[1] : add_node->src[0];
+    const ggml_tensor * a  = (mul_node->src[0] == softplus_node) ? mul_node->src[1] : mul_node->src[0];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(x) && ggml_is_contiguous(dt) && ggml_is_contiguous(a) && ggml_is_contiguous(mul_node));
+
+    const int64_t k   = ggml_nelements(mul_node);
+    const int64_t ne0 = x->ne[0];
+    const int64_t sx1 = x->nb[1] / sizeof(float);
+
+    const int block = 256;
+    const int num_blocks = (int) ((k + block - 1) / block);
+    add_softplus_mul_f32<<<num_blocks, block, 0, ctx.stream()>>>(
+        (const float *) x->data, (const float *) dt->data, (const float *) a->data,
+        (float *) mul_node->data, ne0, sx1, k);
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {

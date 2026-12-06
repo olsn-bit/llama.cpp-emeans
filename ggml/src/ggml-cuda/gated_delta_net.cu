@@ -273,6 +273,78 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
+// Wave32 float4 coalesced decode kernel for S_v == 128, !KDA, !keep_rs_t, !replay:
+// 1 column per 32-lane warp (32 lanes x float4 = 128 floats = 512B coalesced transaction).
+__global__ void __launch_bounds__(128, 4)
+gated_delta_net_f4_128_cuda(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ g,
+        const float * __restrict__ beta,
+        const float * __restrict__ curr_state,
+        float * __restrict__       dst,
+        float * __restrict__       state,
+        int64_t                    H,
+        int64_t                    n_tokens,
+        int64_t                    sq1,
+        int64_t                    sq2,
+        int64_t                    sq3,
+        int64_t                    sv1,
+        int64_t                    sv2,
+        int64_t                    sv3,
+        int64_t                    sb1,
+        int64_t                    sb2,
+        int64_t                    sb3,
+        const uint3                neqk1_magic,
+        const uint3                rq3_magic,
+        float                      scale) {
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      lane     = threadIdx.x; // 0..31
+    const int      col      = blockIdx.z * blockDim.y + threadIdx.y;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t state_off = (int64_t)(sequence * H + h_idx) * 16384 + (int64_t)col * 128;
+    float4 s = reinterpret_cast<const float4 *>(curr_state + state_off)[lane];
+
+    float * attn_data = dst + (sequence * n_tokens * H + h_idx) * 128;
+
+    for (int t = 0; t < n_tokens; t++) {
+        const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+
+        const int64_t gb_off = sequence * sb3 + t * sb2 + h_idx * sb1;
+        const float beta_val = beta[gb_off];
+        const float g_val    = expf(g[gb_off]);
+
+        const float4 kr = reinterpret_cast<const float4 *>(k_t)[lane];
+        const float4 qr = reinterpret_cast<const float4 *>(q_t)[lane];
+
+        const float kv_partial = s.x * kr.x + s.y * kr.y + s.z * kr.z + s.w * kr.w;
+        const float kv_col     = warp_reduce_sum<32>(kv_partial);
+        const float delta_col  = (v_t[col] - g_val * kv_col) * beta_val;
+
+        s.x = g_val * s.x + kr.x * delta_col;
+        s.y = g_val * s.y + kr.y * delta_col;
+        s.z = g_val * s.z + kr.z * delta_col;
+        s.w = g_val * s.w + kr.w * delta_col;
+
+        const float attn_partial = s.x * qr.x + s.y * qr.y + s.z * qr.z + s.w * qr.w;
+        const float attn_col     = warp_reduce_sum<32, true>(attn_partial);
+
+        if (lane == 0) {
+            attn_data[col] = attn_col * scale;
+        }
+        attn_data += 128 * H;
+    }
+
+    reinterpret_cast<float4 *>(state + state_off)[lane] = s;
+}
+
 template <bool KDA, bool keep_rs_t, bool replay = false>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -300,6 +372,22 @@ static void launch_gated_delta_net(
 
     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
+
+    if constexpr (!KDA && !keep_rs_t && !replay) {
+        if (S_v == 128 && warp_size == 32 && n_tokens <= 4 &&
+            (((uintptr_t)q_d | (uintptr_t)k_d | (uintptr_t)s_d | (uintptr_t)state_d) & 15ULL) == 0 &&
+            (sq1 & 3) == 0 && (sq2 & 3) == 0 && (sq3 & 3) == 0) {
+            constexpr int f4_warps = 4;
+            dim3 f4_grid(H, n_seqs, 128 / f4_warps);
+            dim3 f4_block(32, f4_warps, 1);
+            const ggml_cuda_kernel_launch_params f4_params = ggml_cuda_kernel_launch_params(f4_grid, f4_block, 0, stream);
+            ggml_cuda_kernel_launch(gated_delta_net_f4_128_cuda, f4_params,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+            return;
+        }
+    }
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
     switch (S_v) {

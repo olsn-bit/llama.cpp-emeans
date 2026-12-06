@@ -16,6 +16,33 @@
 #include <regex>
 #include <unordered_set>
 
+static bool emeans_dense_q8_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("EMEANS_DENSE_Q8");
+        if (!e || !e[0]) return true;
+        return strcmp(e, "0") != 0 && strcmp(e, "false") != 0 && strcmp(e, "off") != 0 && strcmp(e, "OFF") != 0;
+    }();
+    return enabled;
+}
+
+static bool emeans_is_bf16_dense_q8_candidate(const ggml_tensor * wt, const char * name = nullptr) {
+    if (wt == nullptr ||
+        wt->type != GGML_TYPE_BF16 ||
+        wt->ne[2] != 1 || wt->ne[3] != 1 ||
+        wt->ne[0] < 32 || (wt->ne[0] % 32) != 0 ||
+        wt->ne[1] < 16) {
+        return false;
+    }
+    const char * tname = name ? name : wt->name;
+    if (tname && tname[0]) {
+        if (strcmp(tname, "output.weight") == 0 ||
+            strcmp(tname, "token_embd.weight") == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
@@ -1477,20 +1504,30 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         if (ggml_is_emeans_type(wt->type)) return true;
                         return ggml_is_quantized(wt->type) || wt->type == GGML_TYPE_F16 || wt->type == GGML_TYPE_BF16;
                     };
+                    const bool dense_q8 = emeans_dense_q8_enabled();
                     size_t total_model_bytes = 0, moe_bytes = 0;
                     for (const auto & kv : weights_map) {
                         // Exclude CPU-only per-layer token embeddings (PLE) from GPU VRAM budget
                         if (kv.first == "per_layer_token_embd.weight") continue;
                         const ggml_tensor * wt = kv.second.tensor;
-                        const size_t nb = ggml_nbytes(wt);
+                        size_t nb = ggml_nbytes(wt);
+                        if (dense_q8 && emeans_is_bf16_dense_q8_candidate(wt, kv.first.c_str())) {
+                            nb = ggml_row_size(GGML_TYPE_Q8_0, wt->ne[0]) * (size_t) wt->ne[1];
+                        }
                         total_model_bytes += nb;
                         if (is_moe_cacheable(wt)) {
                             moe_bytes += nb;
                         }
                     }
                     const size_t dense_bytes = total_model_bytes - moe_bytes;
-                    // Reserve safe headroom for KV cache + compute buffers + OS compositor
+                    // Reserve safe headroom for KV cache + compute buffers + OS compositor.
+                    // On Windows WDDM, desktop/compositor VRAM is not subtracted from hipMemGetInfo free_mem,
+                    // so reserve ~29% (>=3 GiB) to prevent silent WDDM Shared Memory paging over PCIe.
+#ifdef _WIN32
+                    size_t reserve = std::max((size_t)(3072ULL * 1024 * 1024), (total_mem * 29) / 100);
+#else
                     size_t reserve = std::max((size_t)(1536ULL * 1024 * 1024), total_mem / 5);
+#endif
                     if (const char * res_env = getenv("EMEANS_VRAM_RESERVE_MIB"); res_env && res_env[0]) {
                         size_t res_mib = (size_t)std::strtoull(res_env, nullptr, 10);
                         if (res_mib >= 256) {
@@ -1635,6 +1672,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
+    }
+
+    if (emeans_dense_q8_enabled() && !ggml_backend_buft_is_host(buft) && emeans_is_bf16_dense_q8_candidate(&t_meta)) {
+        llm_tensor tn_tensor = tn.tensor;
+        if (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & TENSOR_DUPLICATED)) {
+            tn_tensor = LLM_TENSOR_OUTPUT;
+        }
+        try {
+            const llm_tensor_info info = llm_tensor_info_for(tn_tensor);
+            if (info.op == GGML_OP_MUL_MAT) {
+                t_meta.type  = GGML_TYPE_Q8_0;
+                t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+                t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q8_0, t_meta.ne[0]);
+                t_meta.nb[2] = t_meta.ne[1] * t_meta.nb[1];
+                t_meta.nb[3] = t_meta.ne[2] * t_meta.nb[2];
+            }
+        } catch (const std::out_of_range &) {
+        }
     }
 
     ggml_context * ctx = ctx_for_buft(buft);
@@ -2001,6 +2056,11 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    std::vector<uint8_t> bf16_stage;
+    std::vector<uint8_t> q8_stage;
+    size_t bf16_q8_count = 0;
+    size_t bf16_q8_src_bytes = 0;
+    size_t bf16_q8_dst_bytes = 0;
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -2017,6 +2077,64 @@ bool llama_model_loader::load_all_data(
         size_t n_size = ggml_nbytes(cur);
 
         const bool from_mapping = use_mmap || lazy.has(cur);
+
+        if (weight->tensor->type == GGML_TYPE_BF16 && cur->type == GGML_TYPE_Q8_0) {
+            const size_t src_bytes = ggml_nbytes(weight->tensor);
+            const ggml_bf16_t * src_bf16 = nullptr;
+            if (from_mapping) {
+                const auto & mapping = mappings.at(weight->idx);
+                src_bf16 = reinterpret_cast<const ggml_bf16_t *>((const uint8_t *) mapping->addr() + weight->offs);
+            } else {
+                if (bf16_stage.size() < src_bytes) {
+                    bf16_stage.resize(src_bytes);
+                }
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(bf16_stage.data(), src_bytes);
+                src_bf16 = reinterpret_cast<const ggml_bf16_t *>(bf16_stage.data());
+            }
+
+            if (q8_stage.size() < n_size) {
+                q8_stage.resize(n_size);
+            }
+            const int64_t ne0   = cur->ne[0];
+            const int64_t nrows = cur->ne[1];
+            const size_t  q8_row_bytes = ggml_row_size(GGML_TYPE_Q8_0, ne0);
+
+            auto quant_range = [&](int64_t r0, int64_t r1) {
+                std::vector<float> f32_row((size_t) ne0);
+                for (int64_t r = r0; r < r1; ++r) {
+                    ggml_bf16_to_fp32_row(src_bf16 + r * ne0, f32_row.data(), ne0);
+                    ggml_quantize_chunk(GGML_TYPE_Q8_0, f32_row.data(), q8_stage.data() + (size_t) r * q8_row_bytes, 0, 1, ne0, nullptr);
+                }
+            };
+
+            const int64_t n_threads = (nrows >= 256) ? std::min<int64_t>(8, std::max<int64_t>(1, (int64_t) std::thread::hardware_concurrency())) : 1;
+            if (n_threads > 1) {
+                std::vector<std::future<void>> futs;
+                futs.reserve((size_t) n_threads);
+                const int64_t chunk = (nrows + n_threads - 1) / n_threads;
+                for (int64_t t = 0; t < n_threads; ++t) {
+                    const int64_t r0 = t * chunk;
+                    const int64_t r1 = std::min(nrows, r0 + chunk);
+                    if (r0 < r1) {
+                        futs.push_back(std::async(std::launch::async, quant_range, r0, r1));
+                    }
+                }
+                for (auto & f : futs) {
+                    f.get();
+                }
+            } else {
+                quant_range(0, nrows);
+            }
+
+            ggml_backend_tensor_set(cur, q8_stage.data(), 0, n_size);
+            bf16_q8_count++;
+            bf16_q8_src_bytes += src_bytes;
+            bf16_q8_dst_bytes += n_size;
+            size_done += src_bytes;
+            continue;
+        }
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
@@ -2151,6 +2269,14 @@ bool llama_model_loader::load_all_data(
         }
 
         size_done += n_size;
+    }
+
+    if (bf16_q8_count > 0) {
+        LLAMA_LOG_INFO("%s: [emeans] load-time BF16->Q8_0 dense conversion: %zu tensors (%.1f MiB -> %.1f MiB, saved %.1f MiB VRAM)\n",
+            __func__, bf16_q8_count,
+            (double) bf16_q8_src_bytes / (double) MiB,
+            (double) bf16_q8_dst_bytes / (double) MiB,
+            (double) (bf16_q8_src_bytes - bf16_q8_dst_bytes) / (double) MiB);
     }
 
     // free temporary resources used for async uploads

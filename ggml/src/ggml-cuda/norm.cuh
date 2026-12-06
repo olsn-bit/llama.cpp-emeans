@@ -18,6 +18,12 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               mul_tensor,
                                      ggml_tensor *               add_tensor);
 
+void ggml_cuda_op_rms_norm_mul_sigmoid_mul(ggml_backend_cuda_context & ctx,
+                                           ggml_tensor *               rms_node,
+                                           ggml_tensor *               mul_w_node,
+                                           ggml_tensor *               sig_node,
+                                           ggml_tensor *               mul_g_node);
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
