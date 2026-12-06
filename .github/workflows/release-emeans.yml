@@ -429,28 +429,24 @@ jobs:
           prerelease: false
           files: release/*
           body: |
-            Prebuilt `llama.cpp` binaries with **e-means (`.emns`)** HIP/CUDA kernels (`EM1D_Q4`, `EM1D_Q3`, `EM2D_K32`, `EM2D_K16`, `EM2D_K8`), Hadamard rotation, expert remap, WMMA prefill, and 4-bit vision loader support.
+            Prebuilt self-contained `llama.cpp` binaries with native **E-Means** HIP/CUDA kernels (all 8 formats: `EM1D_Q3/Q4/Q5/Q6/Q8`, `EM2D_K8/K16/K32`). No CUDA Toolkit or ROCm SDK install required — standard GPU drivers only.
 
             ### Downloads
-            - **Windows (NVIDIA CUDA 12.4):** `llama-emeans-${{ steps.tag.outputs.name }}-win-cuda-12.4-x64.zip` *(CUDA runtime DLLs included)*
-            - **Windows (AMD ROCm / HIP):** `llama-emeans-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(RDNA 2–4 `gfx1030–gfx1201` + Strix Halo `gfx1151`, HIP/hipBLAS/rocBLAS runtime DLLs included)*
-            - **Linux (Ubuntu NVIDIA CUDA 12.8):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-cuda-12.8-x64.tar.gz` *(CUDA runtime `.so` included)*
-            - **Linux (Ubuntu AMD ROCm / HIP):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.gz`
+            - **Windows NVIDIA (CUDA 12.4):** `llama-emeans-${{ steps.tag.outputs.name }}-win-cuda-12.4-x64.zip` *(binary: `.\llama-server.exe`)*
+            - **Windows AMD (ROCm / HIP, RDNA 2–4 & Strix Halo):** `llama-emeans-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(binary: `.\bin\llama-server.exe`)*
+            - **Linux NVIDIA (Ubuntu CUDA 12.8):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-cuda-12.8-x64.tar.gz`
+            - **Linux AMD (Ubuntu ROCm / HIP):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.gz`
 
-            ### Quick Start (3 Steps)
-            1. **Download & unzip** the archive for your OS/GPU, plus `Inkling-2-Mini-metadata-stub.gguf` and an `.emns` quant from [**`olnnn/Inkling-2-Mini-EMEANS` on Hugging Face**](https://huggingface.co/olnnn/Inkling-2-Mini-EMEANS) (`EM-Q2_XXS` `6.33 GB`, `EM-Q2_S` `7.00 GB`, `EM-Q2_L` `8.15 GB`, or `EM-Q3` `9.87 GB`).
-            2. **Set `EMEANS_MODEL` and start `llama-server`:**
-
-               **Windows PowerShell** *(single-line — paste as-is; use `.\bin\llama-server.exe` on Windows ROCm)*:
+            ### Quick Start — `Qwen4-35B-A3B-EMEANS` (Single-File `.gguf`)
+            1. Unzip the archive for your GPU and download any quant (e.g. `Qwen4-35B-A3B-EM-Q4.gguf`) from [**`olnnn/Qwen4-35B-A3B-EMEANS`**](https://huggingface.co/olnnn/Qwen4-35B-A3B-EMEANS).
+            2. Run (use `.\bin\llama-server.exe` on Windows ROCm, `./llama-server` on Linux):
                ```powershell
-               $env:EMEANS_MODEL = "Inkling-2-Mini-EM-Q3.emns"; .\llama-server.exe -m Inkling-2-Mini-metadata-stub.gguf -a Inkling-2-Mini-EMEANS -ngl 99 -np 1 -c 32768 -ub 128 -fa on -ctk q4_0 -ctv q4_0 --fit off --port 8080
+               .\llama-server.exe -m Qwen4-35B-A3B-EM-Q4.gguf -c 32768 -ngl 99 -np 1 -fa on -ctk q4_0 -ctv q4_0 --fit off --jinja --port 8080
                ```
+            3. Open `http://127.0.0.1:8080` (or connect any OpenAI-compatible client to `http://127.0.0.1:8080/v1`).
 
-               **Linux (bash):**
-               ```bash
-               export EMEANS_MODEL=Inkling-2-Mini-EM-Q3.emns
-               ./llama-server -m Inkling-2-Mini-metadata-stub.gguf -a Inkling-2-Mini-EMEANS -ngl 99 -np 1 -c 32768 -ub 128 -fa on -ctk q4_0 -ctv q4_0 --fit off --port 8080
-               ```
-
-               *(Start with `-c 32768` when browsers/IDEs are open to avoid VRAM spill; raise to `-c 53248` on a clean 12 GB desktop.)*
-            3. **Open `http://127.0.0.1:8080`** in your browser, or connect any OpenAI-compatible client (Open WebUI, OpenCode, Cline, `pi`, SillyTavern, etc.) to `http://127.0.0.1:8080/v1` using model name `Inkling-2-Mini-EMEANS`.
+            ### Quick Start — `Inkling-2-Mini-EMEANS`
+            Download any quant from [**`olnnn/Inkling-2-Mini-EMEANS`**](https://huggingface.co/olnnn/Inkling-2-Mini-EMEANS) and run:
+            ```powershell
+            .\llama-server.exe -m Inkling-2-Mini-EM-Q3.gguf -a Inkling-2-Mini-EMEANS -ngl 99 -np 1 -c 32768 -fa on -ctk q4_0 -ctv q4_0 --fit off --port 8080
+            ```
