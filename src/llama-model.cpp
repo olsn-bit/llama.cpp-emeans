@@ -2974,7 +2974,12 @@ void llama_model::print_info() const {
 }
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
-    return pimpl->dev_layer.at(il).dev;
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hparams.n_layer_mem());
+    const size_t idx = (size_t) il < pimpl->dev_layer.size()
+        ? (size_t) il
+        : (size_t) (hparams.loop_core_start + (((uint32_t) il - hparams.n_layer_all) % std::max(1u, hparams.loop_core_len)));
+    GGML_ASSERT(idx < pimpl->dev_layer.size());
+    return pimpl->dev_layer.at(idx).dev;
 }
 
 ggml_backend_dev_t llama_model::dev_output() const {
@@ -3022,8 +3027,13 @@ static ggml_backend_buffer_type_t select_buft(const buft_list_t & buft_list, con
 }
 
 ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
+    GGML_ASSERT(il >= 0 && (uint32_t) il < hparams.n_layer_mem());
+    const size_t idx = (size_t) il < pimpl->dev_layer.size()
+        ? (size_t) il
+        : (size_t) (hparams.loop_core_start + (((uint32_t) il - hparams.n_layer_all) % std::max(1u, hparams.loop_core_len)));
+    GGML_ASSERT(idx < pimpl->dev_layer.size());
     return ::select_buft(
-            *pimpl->dev_layer.at(il).buft_list,
+            *pimpl->dev_layer.at(idx).buft_list,
             [&](ggml_context * ctx) {
                 ggml_tensor * cur = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
                 ggml_tensor * layer_dir = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
@@ -3556,25 +3566,25 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
                                arch == LLM_ARCH_ZONOS3) {
                         filter_attn = [&](uint32_t il) {
-                            return il < hparams.n_layer() && !hparams.is_recr(il);
+                            return (il < hparams.n_layer() || il >= hparams.n_layer_all) && !hparams.is_recr(il);
                         };
                         filter_recr = [&](uint32_t il) {
-                            return il < hparams.n_layer() && hparams.is_recr(il);
+                            return (il < hparams.n_layer() || il >= hparams.n_layer_all) && hparams.is_recr(il);
                         };
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
                             // QSA runs on the dense-attention layers only
                             filter_idx = [&](uint32_t il) {
-                                return il < hparams.n_layer() && !hparams.is_recr(il);
+                                return (il < hparams.n_layer() || il >= hparams.n_layer_all) && !hparams.is_recr(il);
                             };
                         }
 
                         // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer() && il < hparams.n_layer_all; };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
-                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer() && il < hparams.n_layer_all; };
                             }
                         }
                     }

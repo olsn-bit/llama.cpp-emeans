@@ -99,7 +99,7 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    const uint32_t n_layer = hparams.n_layer_all;
+    const uint32_t n_layer = hparams.n_layer_mem();
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -1614,7 +1614,7 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
 }
 
 std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
-    std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
+    std::vector<ggml_tensor *> res(hparams.n_layer_mem(), nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
         res[il] = layers[idx].k_rot;
     }
@@ -1622,7 +1622,7 @@ std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
 }
 
 std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
-    std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
+    std::vector<ggml_tensor *> res(hparams.n_layer_mem(), nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
         res[il] = layers[idx].v_rot;
     }

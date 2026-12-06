@@ -3140,6 +3140,35 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
 
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+    ~llama_model_qwen4exp() override;
+
+    // Optional Looped-Qwen4 sidecar (EMEANS_LOOP_ADAPTER=<path to loop_adapter_mlx.safetensors>)
+    struct loop_adapter_t {
+        bool     enabled     = false;
+        int      num_passes  = 1;
+        int      core_start  = 12;
+        int      core_end    = 28;
+        float    cd_omega     = 0.0f;
+        bool     cd_ref_first = true;
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+
+        ggml_tensor * entry_a = nullptr; // [2*hc*n_embd, 128] F16
+        ggml_tensor * entry_b = nullptr; // [128, hc*n_embd]   F16
+        ggml_tensor * norm_a  = nullptr; // [n_embd, hc]       F32
+        ggml_tensor * norm_s  = nullptr; // [n_embd, hc]       F32
+        std::map<int, ggml_tensor *> we_gm;
+        std::map<int, ggml_tensor *> we_gs_tanh;
+
+        struct mixer_layer_t {
+            ggml_tensor * mix_a = nullptr; // [hc*n_embd, 128] F16
+            ggml_tensor * mix_b = nullptr; // [128, hc*n_embd] F16
+            ggml_tensor * norm  = nullptr; // [n_embd, hc]     F32
+            std::map<int, ggml_tensor *> gamma;
+            std::map<int, ggml_tensor *> one_plus_dkappa;
+        };
+        std::map<int, mixer_layer_t> mixers;
+    } loop;
 
     class llm_graph_input_kpool;
 
@@ -3182,7 +3211,8 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                            int   il_mem = -1);
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
@@ -3204,12 +3234,14 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                            int   il_mem = -1);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
-                            int   il);
+                            int   il,
+                            int   il_mem = -1);
 
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,

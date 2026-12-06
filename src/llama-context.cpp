@@ -2936,6 +2936,9 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::graph_max_nodes() const {
     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    if (model.hparams.n_layer_loop_extra > 0) {
+        res += 96u * model.hparams.n_layer_loop_extra;
+    }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }
@@ -2943,14 +2946,14 @@ uint32_t llama_context::graph_max_nodes() const {
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
     // which the per-tensor estimates above do not cover for models with few tensors per layer
     if (cparams.moe_cache_size > 0) {
-        res += 32u*model.hparams.n_layer_all;
+        res += 32u*model.hparams.n_layer_mem();
     }
 
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
-        res += 16u*model.hparams.n_layer_all;
+        res += 16u*model.hparams.n_layer_mem();
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

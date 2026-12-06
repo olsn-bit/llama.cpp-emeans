@@ -1490,7 +1490,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     }
                     const size_t dense_bytes = total_model_bytes - moe_bytes;
                     // Reserve safe headroom for KV cache + compute buffers + OS compositor
-                    const size_t reserve = std::max((size_t)(1536ULL * 1024 * 1024), total_mem / 5);
+                    size_t reserve = std::max((size_t)(1536ULL * 1024 * 1024), total_mem / 5);
+                    if (const char * res_env = getenv("EMEANS_VRAM_RESERVE_MIB"); res_env && res_env[0]) {
+                        size_t res_mib = (size_t)std::strtoull(res_env, nullptr, 10);
+                        if (res_mib >= 256) {
+                            reserve = res_mib * 1024ULL * 1024ULL;
+                        }
+                    }
                     if (total_model_bytes + reserve <= free_mem || moe_bytes == 0) {
                         LLAMA_LOG_INFO("llama_model_loader: [emeans] auto VRAM budget: model=%.0f MiB (dense=%.0f + moe=%.0f) fits in free=%.0f MiB (reserve=%.0f MiB) -> 100%% VRAM (cache OFF)\n",
                             (double)total_model_bytes / (1024.0 * 1024.0), (double)dense_bytes / (1024.0 * 1024.0),

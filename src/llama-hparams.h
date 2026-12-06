@@ -72,7 +72,11 @@ struct llama_hparams {
     uint32_t n_embd;
     uint32_t n_layer_all;
     uint32_t n_layer_nextn = 0;
+    uint32_t n_layer_loop_extra = 0; // virtual KV/GDN layers for recurrent loop passes
+    uint32_t loop_core_start    = 12;
+    uint32_t loop_core_len      = 16;
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
+    uint32_t n_layer_mem() const { return n_layer_all + n_layer_loop_extra; }
 
     // granite-switch: index of the single-head "router" KV layer that encodes
     // per-token adapter selection. -1 when the model has no such layer.

@@ -1781,7 +1781,12 @@ static void * ggml_cuda_host_malloc(size_t size) {
 
     void * ptr = nullptr;
 #ifdef GGML_USE_HIP
-    cudaError_t err = hipHostMalloc((void **) &ptr, size, hipHostMallocMapped);
+    // Large weight buffers (>=64 MiB, e.g. MoE experts) use NonCoherent cached pinned host memory:
+    // gives full ~36 GB/s cached CPU DDR4 reads AND ~26 GB/s GPU zero-copy PCIe reads with 0 duplicate RAM!
+    const unsigned int hip_flags = (size >= (64ULL << 20))
+        ? (hipHostMallocMapped | hipHostMallocNonCoherent)
+        : hipHostMallocMapped;
+    cudaError_t err = hipHostMalloc((void **) &ptr, size, hip_flags);
 #else
     cudaError_t err = cudaHostAlloc((void **) &ptr, size, cudaHostAllocMapped);
 #endif
@@ -2307,6 +2312,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src0 = dst->src[0];
     if (ggml_cuda_emeans_has(src0)) {
+        // Keep HIP Graphs ON for decode (n_tokens <= 4), skip costly 512-token prefill graph capture!
+        if (ggml_cuda_emeans_is_cached(src0) && dst->src[2] && dst->src[2]->ne[1] > 4) {
+            return true;
+        }
         return false;
     }
     const ggml_tensor * src1 = dst->src[1];
@@ -3119,8 +3128,59 @@ static bool ggml_cuda_graph_debug_enabled() {
     return enabled;
 }
 
-static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+static bool ggml_cuda_op_profile_enabled() {
+    static const bool en = []() {
+        const char * e = getenv("EMEANS_OP_PROFILE");
+        return e && e[0] && e[0] != '0';
+    }();
+    return en;
+}
 
+struct ggml_cuda_op_prof_t {
+    struct Entry { uint64_t calls = 0; double ms = 0.0; };
+    std::unordered_map<std::string, Entry> tab[2]; // 0=decode(<=4), 1=prefill(>4)
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    void record(int phase, const std::string & key, cudaStream_t st, bool is_start) {
+        if (!e0) { (void)cudaEventCreateWithFlags(&e0, 0); (void)cudaEventCreateWithFlags(&e1, 0); }
+        if (is_start) {
+            (void)cudaEventRecord(e0, st);
+        } else {
+            (void)cudaEventRecord(e1, st);
+            (void)cudaEventSynchronize(e1);
+            float dt = 0.0f;
+#ifdef GGML_USE_HIP
+            (void)hipEventElapsedTime(&dt, e0, e1);
+#else
+            (void)cudaEventElapsedTime(&dt, e0, e1);
+#endif
+            auto & ent = tab[phase][key];
+            ent.calls++;
+            ent.ms += (double)dt;
+        }
+    }
+    ~ggml_cuda_op_prof_t() {
+        if (!ggml_cuda_op_profile_enabled()) return;
+        for (int p = 0; p < 2; ++p) {
+            if (tab[p].empty()) continue;
+            std::vector<std::pair<std::string, Entry>> v(tab[p].begin(), tab[p].end());
+            std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+            double tot = 0.0; for (const auto & kv : v) tot += kv.second.ms;
+            fprintf(stderr, "\n=== [op-prof] %s TOTAL GPU OPS = %.1f ms ===\n", p == 0 ? "DECODE" : "PREFILL", tot);
+            for (size_t i = 0; i < std::min<size_t>(20, v.size()); ++i) {
+                fprintf(stderr, "  %-28s | calls=%6llu | %7.1f ms (%4.1f%%)\n",
+                        v[i].first.c_str(), (unsigned long long)v[i].second.calls,
+                        v[i].second.ms, tot > 0 ? 100.0 * v[i].second.ms / tot : 0.0);
+            }
+            fflush(stderr);
+        }
+    }
+};
+static ggml_cuda_op_prof_t & ggml_cuda_op_prof() { static ggml_cuda_op_prof_t p; return p; }
+
+static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+    if (ggml_cuda_emeans_disable_graph() || ggml_cuda_op_profile_enabled()) {
+        return false;
+    }
     bool use_cuda_graph = true;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
 
@@ -3459,9 +3519,25 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                const bool op_prof = ggml_cuda_op_profile_enabled();
+                int op_phase = 0;
+                if (op_prof) {
+                    int64_t max_tok = 1;
+                    for (int k = 0; k < cgraph->n_nodes; ++k) {
+                        if (cgraph->nodes[k]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[k]->src[2]) {
+                            max_tok = std::max(max_tok, cgraph->nodes[k]->src[2]->ne[1]);
+                            break;
+                        }
+                    }
+                    op_phase = (max_tok > 4) ? 1 : 0;
+                    ggml_cuda_op_prof().record(op_phase, "", cuda_ctx->stream(), true);
+                }
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    if (op_prof) {
+                        ggml_cuda_op_prof().record(op_phase, std::string("FUSED:") + ggml_op_name(node->op), cuda_ctx->stream(), false);
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3489,6 +3565,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (op_prof) {
+                    std::string k = ggml_op_name(node->op);
+                    if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
+                        k += std::string(":") + ggml_type_name(node->src[0]->type);
+                        if (node->src[0]->buffer && ggml_backend_buft_is_cuda_host(node->src[0]->buffer->buft)) k += "(HOST)";
+                    } else if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]) {
+                        k += std::string(":") + ggml_type_name(node->src[0]->type);
+                    }
+                    ggml_cuda_op_prof().record(op_phase, k, cuda_ctx->stream(), false);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
