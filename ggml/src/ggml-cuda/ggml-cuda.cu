@@ -101,6 +101,18 @@
 #include <nvml.h>
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
+#include <cstring>
+#endif // defined(_WIN32) && !defined(GGML_USE_MUSA)
+
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
 #define GGML_LOG_WARN_ONCE(str) \
@@ -4175,6 +4187,121 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 }
 #endif // defined(__linux__)
 
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+struct ggml_cuda_dxgi_cache_entry {
+    bool            initialized = false;
+    bool            matched     = false;
+    bool            logged      = false;
+    IDXGIAdapter3 * adapter     = nullptr;
+};
+
+struct ggml_cuda_dxgi_state {
+    std::mutex                                 mtx;
+    bool                                       factory_init = false;
+    HMODULE                                    h_dxgi       = nullptr;
+    IDXGIFactory1 *                            factory      = nullptr;
+    std::map<int, ggml_cuda_dxgi_cache_entry>  devices;
+};
+
+static ggml_cuda_dxgi_state & ggml_cuda_dxgi_get_state() {
+    static ggml_cuda_dxgi_state state;
+    return state;
+}
+
+static bool ggml_cuda_dxgi_query_local_budget(int physical_device, uint64_t * out_budget, uint64_t * out_usage) {
+    ggml_cuda_dxgi_state & st = ggml_cuda_dxgi_get_state();
+    std::lock_guard<std::mutex> lock(st.mtx);
+
+    if (!st.factory_init) {
+        st.factory_init = true;
+        st.h_dxgi = LoadLibraryW(L"dxgi.dll");
+        if (st.h_dxgi) {
+            typedef HRESULT(WINAPI * PFN_CreateDXGIFactory1)(REFIID, void **);
+            auto pCreate = reinterpret_cast<PFN_CreateDXGIFactory1>(
+                GetProcAddress(st.h_dxgi, "CreateDXGIFactory1"));
+            if (pCreate) {
+                HRESULT hr = pCreate(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&st.factory));
+                if (FAILED(hr)) {
+                    st.factory = nullptr;
+                }
+            }
+        }
+    }
+
+    ggml_cuda_dxgi_cache_entry & entry = st.devices[physical_device];
+    if (!entry.initialized) {
+        entry.initialized = true;
+        if (st.factory) {
+            cudaDeviceProp prop = {};
+            if (cudaGetDeviceProperties(&prop, physical_device) == cudaSuccess) {
+                bool luid_nonzero = false;
+                for (int i = 0; i < 8; ++i) {
+                    if (prop.luid[i] != 0) {
+                        luid_nonzero = true;
+                        break;
+                    }
+                }
+                if (luid_nonzero) {
+                    IDXGIAdapter1 * adapter = nullptr;
+                    for (UINT i = 0; st.factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+                        DXGI_ADAPTER_DESC1 desc = {};
+                        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                            const bool is_software =
+                                (desc.VendorId == 0x1414) ||
+                                ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0);
+                            if (!is_software && std::memcmp(&desc.AdapterLuid, prop.luid, 8) == 0) {
+                                IDXGIAdapter3 * adapter3 = nullptr;
+                                if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&adapter3))) && adapter3) {
+                                    entry.adapter = adapter3;
+                                    entry.matched = true;
+                                }
+                                adapter->Release();
+                                break;
+                            }
+                        }
+                        adapter->Release();
+                        adapter = nullptr;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!entry.matched || !entry.adapter) {
+        return false;
+    }
+
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    if (FAILED(entry.adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+        return false;
+    }
+
+    *out_budget = info.Budget;
+    *out_usage  = info.CurrentUsage;
+    return true;
+}
+
+static void ggml_cuda_dxgi_log_once(
+        int physical_device, bool matched, uint64_t budget, uint64_t usage, size_t clamped_free, size_t raw_free) {
+    ggml_cuda_dxgi_state & st = ggml_cuda_dxgi_get_state();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    ggml_cuda_dxgi_cache_entry & entry = st.devices[physical_device];
+    if (entry.logged) {
+        return;
+    }
+    entry.logged = true;
+    const double mib = 1024.0 * 1024.0;
+    if (matched) {
+        GGML_LOG_INFO("%s: dxgi: dev=%d luid_match=Y budget=%.0f MiB usage=%.0f MiB -> free clamp %.0f MiB (raw %.0f MiB)\n",
+            __func__, physical_device, (double)budget / mib, (double)usage / mib,
+            (double)clamped_free / mib, (double)raw_free / mib);
+    } else {
+        GGML_LOG_INFO("%s: dxgi: dev=%d luid_match=N -> keeping raw free %.0f MiB\n",
+            __func__, physical_device, (double)raw_free / mib);
+    }
+}
+#endif // defined(_WIN32) && !defined(GGML_USE_MUSA)
+
 static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     ggml_cuda_set_device(ctx->device);
@@ -4186,6 +4313,24 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
         *total = 0;
         return;
     }
+
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+    {
+        uint64_t dxgi_budget = 0;
+        uint64_t dxgi_usage  = 0;
+        const int phys_dev = ggml_cuda_get_physical_device(ctx->device);
+        const size_t raw_free = *free;
+        if (ggml_cuda_dxgi_query_local_budget(phys_dev, &dxgi_budget, &dxgi_usage)) {
+            const size_t dxgi_free = (dxgi_budget > dxgi_usage) ? (size_t)(dxgi_budget - dxgi_usage) : 0;
+            if (dxgi_free < *free) {
+                *free = dxgi_free;
+            }
+            ggml_cuda_dxgi_log_once(phys_dev, true, dxgi_budget, dxgi_usage, *free, raw_free);
+        } else {
+            ggml_cuda_dxgi_log_once(phys_dev, false, 0, 0, *free, raw_free);
+        }
+    }
+#endif // defined(_WIN32) && !defined(GGML_USE_MUSA)
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/17368
 #if defined(__linux__) && !defined(GGML_USE_HIP)

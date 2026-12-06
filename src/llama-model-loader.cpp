@@ -1520,11 +1520,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         }
                     }
                     const size_t dense_bytes = total_model_bytes - moe_bytes;
-                    // Reserve safe headroom for KV cache + compute buffers + OS compositor.
-                    // On Windows WDDM, desktop/compositor VRAM is not subtracted from hipMemGetInfo free_mem,
-                    // so reserve ~29% (>=3 GiB) to prevent silent WDDM Shared Memory paging over PCIe.
+                    // Reserve safe headroom for KV cache + compute buffers + graphs + small desktop-growth margin.
+                    // On Windows, live WDDM desktop/app VRAM usage is already subtracted via DXGI QueryVideoMemoryInfo
+                    // in ggml_backend_dev_memory(), so we only need a flat engine-only reserve (2,048 MiB) instead of
+                    // taxing total VRAM by a fixed percentage.
 #ifdef _WIN32
-                    size_t reserve = std::max((size_t)(3072ULL * 1024 * 1024), (total_mem * 29) / 100);
+                    size_t reserve = 2048ULL * 1024 * 1024;
 #else
                     size_t reserve = std::max((size_t)(1536ULL * 1024 * 1024), total_mem / 5);
 #endif
