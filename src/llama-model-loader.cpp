@@ -8,12 +8,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <regex>
+#include <thread>
 #include <unordered_set>
 
 static bool emeans_dense_q8_enabled() {
@@ -1725,6 +1728,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             } else {
                 struct ggml_tensor * lut_tensor = ggml_dup_tensor(ctx, lut_meta);
                 ggml_set_name(lut_tensor, lut_name.c_str());
+                if (is_lazy && !no_alloc) {
+                    lazy.add_aux(lut_name, lut_meta, &require_weight(lut_name.c_str()));
+                }
                 n_created++;
             }
 
@@ -1733,6 +1739,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             if (remap_meta != NULL) {
                 struct ggml_tensor * remap_tensor = ggml_dup_tensor(ctx, remap_meta);
                 ggml_set_name(remap_tensor, remap_name.c_str());
+                if (is_lazy && !no_alloc) {
+                    lazy.add_aux(remap_name, remap_meta, &require_weight(remap_name.c_str()));
+                }
                 n_created++;
             }
         }
@@ -2053,6 +2062,90 @@ bool llama_model_loader::load_all_data(
             }
             return staged_a && ggml_nbytes(a) > ggml_nbytes(b);
         });
+    }
+
+    // Parallel 16 MiB sliced I/O for host-resident tensors when !use_mmap (-lm dio / -lm none).
+    if (!use_mmap && !files.empty()) {
+        struct host_read_job { uint16_t file_idx; size_t file_offset; uint8_t * dest; size_t len; };
+        constexpr size_t k_slice = 16 * 1024 * 1024;
+        std::vector<host_read_job> jobs;
+        std::vector<ggml_tensor *> host_tensors, remaining;
+        remaining.reserve(tensors.size());
+        size_t total_host = 0;
+
+        for (struct ggml_tensor * cur : tensors) {
+            const auto * w = get_weight(ggml_get_name(cur));
+            if (!w) { continue; }
+            const bool is_bf16_q8 = (w->tensor->type == GGML_TYPE_BF16 && cur->type == GGML_TYPE_Q8_0);
+            if (!lazy.has(cur) && !is_bf16_q8 && cur->buffer && ggml_backend_buffer_is_host(cur->buffer)) {
+                const size_t n_size = ggml_nbytes(cur);
+                host_tensors.push_back(cur);
+                total_host += n_size;
+                uint8_t * dst = static_cast<uint8_t *>(cur->data);
+                for (size_t off = 0; off < n_size; off += k_slice) {
+                    jobs.push_back({ w->idx, w->offs + off, dst + off, std::min(k_slice, n_size - off) });
+                }
+            } else {
+                remaining.push_back(cur);
+            }
+        }
+
+        if (!jobs.empty()) {
+            std::sort(jobs.begin(), jobs.end(), [](const host_read_job & a, const host_read_job & b) {
+                return a.file_idx != b.file_idx ? a.file_idx < b.file_idx : a.file_offset < b.file_offset;
+            });
+
+            const size_t n_threads = std::min(jobs.size(), std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency())));
+            std::atomic<size_t> next{0}, bytes_done{0};
+            std::atomic<bool>   stop{false};
+            std::mutex          err_mtx;
+            std::exception_ptr  first_err;
+
+            auto run_worker = [&](bool is_main) {
+                try {
+                    std::vector<std::unique_ptr<llama_file::thread_reader>> readers(files.size());
+                    while (!stop.load(std::memory_order_relaxed)) {
+                        const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= jobs.size()) { break; }
+                        const auto & j = jobs[idx];
+                        if (!readers[j.file_idx]) {
+                            readers[j.file_idx] = std::make_unique<llama_file::thread_reader>(*files.at(j.file_idx), k_slice);
+                        }
+                        readers[j.file_idx]->read_at(j.file_offset, j.dest, j.len);
+                        const size_t cur_done = bytes_done.fetch_add(j.len, std::memory_order_relaxed) + j.len;
+                        if (is_main && progress_callback &&
+                            !progress_callback((float) (size_done + cur_done) / size_data, progress_callback_user_data)) {
+                            stop.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(err_mtx);
+                    if (!first_err) { first_err = std::current_exception(); }
+                    stop.store(true, std::memory_order_relaxed);
+                }
+            };
+
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads - 1);
+            for (size_t t = 1; t < n_threads; ++t) { workers.emplace_back(run_worker, false); }
+            run_worker(true);
+            for (auto & w : workers) { w.join(); }
+
+            if (first_err) { std::rethrow_exception(first_err); }
+            if (stop.load(std::memory_order_relaxed)) { return false; }
+
+            if (check_tensors) {
+                for (struct ggml_tensor * cur : host_tensors) {
+                    const size_t n_size = ggml_nbytes(cur);
+                    validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
+                        return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
+                    }));
+                }
+            }
+            size_done += total_host;
+            tensors = std::move(remaining);
+        }
     }
 
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load

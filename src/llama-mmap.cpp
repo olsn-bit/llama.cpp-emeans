@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
+#include <new>
 #include <cerrno>
 #include <algorithm>
 
@@ -69,7 +70,7 @@ struct llama_file::impl {
     HANDLE fp_win32        = INVALID_HANDLE_VALUE;
     HANDLE fp_win32_direct = INVALID_HANDLE_VALUE;
 
-    std::string GetErrorMessageWin32(DWORD error_code) const {
+    static std::string GetErrorMessageWin32(DWORD error_code) {
         std::string ret;
         LPSTR lpMsgBuf = NULL;
         DWORD bufLen = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -675,6 +676,139 @@ uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
 void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
+
+struct llama_file::thread_reader::impl {
+    size_t file_size    = 0;
+    size_t alignment    = 1;
+    size_t scratch_size = 0;
+    bool   use_direct   = false;
+    void * scratch      = nullptr;
+#ifdef _WIN32
+    HANDLE h = INVALID_HANDLE_VALUE;
+#else
+    int    fd = -1;
+#endif
+
+    impl(const llama_file & file, size_t req_scratch)
+        : file_size(file.pimpl->size),
+          alignment(file.pimpl->alignment),
+          use_direct(file.pimpl->has_direct_io()) {
+#ifdef _WIN32
+        auto reopen = [&](DWORD flags) {
+            return ReOpenFile(file.pimpl->fp_win32, GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags);
+        };
+        if (use_direct) {
+            h = reopen(FILE_FLAG_NO_BUFFERING);
+            if (h == INVALID_HANDLE_VALUE) { use_direct = false; alignment = 1; }
+        }
+        if (!use_direct) {
+            h = reopen(FILE_FLAG_SEQUENTIAL_SCAN);
+            if (h == INVALID_HANDLE_VALUE) {
+                throw std::runtime_error(format("thread_reader ReOpenFile failed: %s",
+                    llama_file::impl::GetErrorMessageWin32(GetLastError()).c_str()));
+            }
+        }
+        if (use_direct) {
+            scratch_size = (std::max<size_t>(req_scratch, alignment) + alignment - 1) & ~(alignment - 1);
+            scratch = _aligned_malloc(scratch_size, std::max<size_t>(alignment, 4096));
+            if (!scratch) { CloseHandle(h); h = INVALID_HANDLE_VALUE; throw std::bad_alloc(); }
+        }
+#else
+        fd = file.file_id();
+        if (use_direct) {
+            scratch_size = (std::max<size_t>(req_scratch, alignment) + alignment - 1) & ~(alignment - 1);
+            if (posix_memalign(&scratch, alignment, scratch_size) != 0) { throw std::bad_alloc(); }
+        }
+#endif
+    }
+
+    ~impl() {
+#ifdef _WIN32
+        if (scratch) { _aligned_free(scratch); }
+        if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); }
+#else
+        if (scratch) { free(scratch); }
+#endif
+    }
+
+    // Read `n` bytes at `off` into `buf` (allows short final block at EOF for aligned direct reads).
+    void read_os(size_t off, void * buf, size_t n, bool allow_eof_pad) {
+#ifdef _WIN32
+        LARGE_INTEGER li;
+        li.QuadPart = static_cast<LONGLONG>(off);
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
+            throw std::runtime_error(format("thread_reader seek error: %s",
+                llama_file::impl::GetErrorMessageWin32(GetLastError()).c_str()));
+        }
+        const size_t max_chunk = use_direct ? (static_cast<size_t>(MAXDWORD) & ~(alignment - 1)) : static_cast<size_t>(MAXDWORD);
+        for (size_t got = 0; got < n; ) {
+            const DWORD to_read = static_cast<DWORD>(std::min(n - got, max_chunk));
+            DWORD chunk = 0;
+            if (!ReadFile(h, static_cast<char *>(buf) + got, to_read, &chunk, nullptr)) {
+                const DWORD err = GetLastError();
+                if (allow_eof_pad && err == ERROR_HANDLE_EOF && off + got >= file_size) { break; }
+                throw std::runtime_error(format("thread_reader read error: %s",
+                    llama_file::impl::GetErrorMessageWin32(err).c_str()));
+            }
+            got += chunk;
+            if (chunk < to_read) {
+                if (allow_eof_pad && off + got >= file_size) { break; }
+                throw std::runtime_error("unexpectedly reached end of file");
+            }
+        }
+#else
+        for (size_t got = 0; got < n; ) {
+            const ssize_t ret = ::pread(fd, static_cast<char *>(buf) + got, n - got, static_cast<off_t>(off + got));
+            if (ret < 0) {
+                if (errno == EINTR) { continue; }
+                throw std::runtime_error(format("thread_reader pread error: %s", strerror(errno)));
+            }
+            if (ret == 0) {
+                if (allow_eof_pad && off + got >= file_size) { break; }
+                throw std::runtime_error("unexpectedly reached end of file");
+            }
+            got += static_cast<size_t>(ret);
+        }
+#endif
+    }
+
+    void read_at(size_t offset, void * dest, size_t len) {
+        if (len == 0) { return; }
+        if (offset > file_size || len > file_size - offset) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        if (!use_direct) {
+            read_os(offset, dest, len, false);
+            return;
+        }
+        const size_t aligned_off = offset & ~(alignment - 1);
+        size_t skip   = offset - aligned_off;
+        size_t copied = 0;
+        const size_t total = (skip + len + alignment - 1) & ~(alignment - 1);
+        for (size_t done = 0; done < total; ) {
+            const size_t n = std::min(scratch_size, total - done);
+            read_os(aligned_off + done, scratch, n, true);
+            const size_t cskip = std::min(skip, n);
+            const size_t count = std::min(n - cskip, len - copied);
+            if (count > 0) {
+                std::memcpy(static_cast<char *>(dest) + copied, static_cast<const char *>(scratch) + cskip, count);
+            }
+            copied += count;
+            skip   -= cskip;
+            done   += n;
+        }
+    }
+};
+
+llama_file::thread_reader::thread_reader(const llama_file & file, size_t scratch_bytes) :
+    pimpl(std::make_unique<impl>(file, scratch_bytes)) {}
+
+llama_file::thread_reader::~thread_reader() = default;
+
+void llama_file::thread_reader::read_at(size_t offset, void * dest, size_t len) {
+    pimpl->read_at(offset, dest, len);
+}
 
 // llama_mmap
 

@@ -93,6 +93,14 @@ struct llama_model_loader {
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
+        // register an auxiliary tensor (e.g. .emns_lut / .emns_remap) owned by an already-lazy parent tensor
+        void add_aux(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+            if (w) {
+                ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+                tensors.insert(name);
+            }
+        }
+
         bool any() const {
             return !ranges.empty();
         }

@@ -39,6 +39,21 @@ struct llama_file {
 
     size_t read_alignment() const;
     bool has_direct_io() const;
+
+    // Per-thread reader for parallel positioned reads (uses independent FILE_FLAG_NO_BUFFERING
+    // handles on Windows and lock-free pread() on POSIX with a reusable aligned scratch buffer).
+    struct thread_reader {
+        explicit thread_reader(const llama_file & file, size_t scratch_bytes = 16 * 1024 * 1024);
+        ~thread_reader();
+
+        thread_reader(const thread_reader &) = delete;
+        thread_reader & operator=(const thread_reader &) = delete;
+
+        void read_at(size_t offset, void * dest, size_t len);
+    private:
+        struct impl;
+        std::unique_ptr<impl> pimpl;
+    };
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
