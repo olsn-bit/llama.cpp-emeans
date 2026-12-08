@@ -1855,6 +1855,9 @@ __global__ void em_lru_resolve_decode_wave_kernel(
         misses++;
         __syncthreads();
     }
+#if defined(__clang__)
+    #pragma clang loop vectorize(disable) unroll(disable)
+#endif
     for (int i = lane; i < nt; i += 32) {
         const uint2 ti = all_tiles[i];
         const int e = (int)(ti.x >> 4);
