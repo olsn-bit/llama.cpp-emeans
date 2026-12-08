@@ -2233,6 +2233,145 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+#ifdef GGML_USE_HIP
+// Fast FP32 register-tiled GEMM for small-M F32 weights (e.g. Qwen4 MoE router 256x512x2048),
+// avoiding catastrophic rocBLAS SGEMM fallback on RDNA2 Windows (438.5 ms -> ~6 ms).
+static __global__ void __launch_bounds__(256, 2)
+mul_mat_f32_tiled_cuda(
+        const float * __restrict__ src0, // [K, M] row-major (ne00=K, ne01=M)
+        const float * __restrict__ src1, // [K, N] row-major (ne10=K, ne11=N)
+        float * __restrict__       dst,  // [M, N] row-major (ne0=M, ne1=N)
+        int64_t M, int64_t N, int64_t K,
+        int64_t s01, int64_t s11, int64_t ldc) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int BK = 16;
+
+    const int bm = blockIdx.x * BM;
+    const int bn = blockIdx.y * BN;
+
+    const int tid = threadIdx.x; // 0..255
+    const int tx  = tid & 15;    // 0..15 (N tile)
+    const int ty  = tid >> 4;    // 0..15 (M tile)
+
+    const int load_row = tid >> 2;       // 0..63
+    const int load_k   = (tid & 3) << 2; // 0, 4, 8, 12
+
+    __shared__ float As[BK][BM + 1];
+    __shared__ float Bs[BK][BN + 1];
+
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = 0.0f;
+        }
+    }
+
+    const bool a_row_valid = (bm + load_row) < M;
+    const bool b_row_valid = (bn + load_row) < N;
+    const float * a_ptr = src0 + (bm + load_row) * s01 + load_k;
+    const float * b_ptr = src1 + (bn + load_row) * s11 + load_k;
+
+    for (int64_t k0 = 0; k0 < K; k0 += BK) {
+        float4 a4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (a_row_valid && (k0 + load_k + 3) < K) {
+            a4 = reinterpret_cast<const float4 *>(a_ptr + k0)[0];
+        } else if (a_row_valid) {
+            const int64_t rem = K - (k0 + load_k);
+            if (rem > 0) a4.x = a_ptr[k0 + 0];
+            if (rem > 1) a4.y = a_ptr[k0 + 1];
+            if (rem > 2) a4.z = a_ptr[k0 + 2];
+            if (rem > 3) a4.w = a_ptr[k0 + 3];
+        }
+        As[load_k + 0][load_row] = a4.x;
+        As[load_k + 1][load_row] = a4.y;
+        As[load_k + 2][load_row] = a4.z;
+        As[load_k + 3][load_row] = a4.w;
+
+        float4 b4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (b_row_valid && (k0 + load_k + 3) < K) {
+            b4 = reinterpret_cast<const float4 *>(b_ptr + k0)[0];
+        } else if (b_row_valid) {
+            const int64_t rem = K - (k0 + load_k);
+            if (rem > 0) b4.x = b_ptr[k0 + 0];
+            if (rem > 1) b4.y = b_ptr[k0 + 1];
+            if (rem > 2) b4.z = b_ptr[k0 + 2];
+            if (rem > 3) b4.w = b_ptr[k0 + 3];
+        }
+        Bs[load_k + 0][load_row] = b4.x;
+        Bs[load_k + 1][load_row] = b4.y;
+        Bs[load_k + 2][load_row] = b4.z;
+        Bs[load_k + 3][load_row] = b4.w;
+
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < BK; ++kk) {
+            float av[4];
+            float bv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                av[i] = As[kk][ty * 4 + i];
+                bv[i] = Bs[kk][tx * 4 + i];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int64_t n = bn + tx * 4 + j;
+        if (n < N) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int64_t m = bm + ty * 4 + i;
+                if (m < M) {
+                    dst[n * ldc + m] = acc[i][j];
+                }
+            }
+        }
+    }
+}
+
+// Fast FP32 M=1 dot kernel (1 warp per token, float4 coalesced) for e.g. ffn_gate_inp_shexp [2048x1].
+static __global__ void __launch_bounds__(128, 4)
+mul_mat_f32_m1_cuda(
+        const float * __restrict__ src0, // [K, 1]
+        const float * __restrict__ src1, // [K, N]
+        float * __restrict__       dst,  // [1, N]
+        int64_t N, int64_t K4, int64_t s11) {
+    const int lane = threadIdx.x; // 0..31
+    const int64_t n = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (n >= N) {
+        return;
+    }
+    const float4 * a4 = reinterpret_cast<const float4 *>(src0);
+    const float4 * b4 = reinterpret_cast<const float4 *>(src1 + n * s11);
+    float sum = 0.0f;
+    for (int64_t i = lane; i < K4; i += 32) {
+        const float4 va = a4[i];
+        const float4 vb = b4[i];
+        sum = fmaf(va.x, vb.x, sum);
+        sum = fmaf(va.y, vb.y, sum);
+        sum = fmaf(va.z, vb.z, sum);
+        sum = fmaf(va.w, vb.w, sum);
+    }
+    sum = warp_reduce_sum<32>(sum);
+    if (lane == 0) {
+        dst[n] = sum;
+    }
+}
+#endif // GGML_USE_HIP
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -2245,6 +2384,38 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }
+
+#ifdef GGML_USE_HIP
+    // Fast FP32 prefill kernels for small-M F32 weights (avoids slow rocBLAS SGEMM on RDNA2).
+    // The batch threshold matches the MMVF limit, so the [MMVF_MAX_BATCH_SIZE+1 .. 16] band no longer
+    // falls through to the slow rocBLAS SGEMM path.
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne11 > MMVF_MAX_BATCH_SIZE &&
+        (ne00 & 3) == 0 && src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+        (((uintptr_t) src0->data | (uintptr_t) src1->data) & 15ULL) == 0) {
+        const int64_t s01 = src0->nb[1] / sizeof(float);
+        const int64_t s11 = src1->nb[1] / sizeof(float);
+        const int64_t ldc = dst->nb[1] / sizeof(float);
+        if ((s01 & 3) == 0 && (s11 & 3) == 0) {
+            if (ne01 == 1 && ldc == 1 && ggml_cuda_info().devices[ctx.device].warp_size == 32) {
+                dim3 block(32, 4, 1);
+                dim3 grid((ne11 + 3) / 4, 1, 1);
+                mul_mat_f32_m1_cuda<<<grid, block, 0, ctx.stream()>>>(
+                    (const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+                    ne11, ne00 / 4, s11);
+                return false;
+            }
+            if (ne01 > 1 && ne01 <= 1024) {
+                dim3 block(256, 1, 1);
+                dim3 grid((ne01 + 63) / 64, (ne11 + 63) / 64, 1);
+                mul_mat_f32_tiled_cuda<<<grid, block, 0, ctx.stream()>>>(
+                    (const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+                    ne01, ne11, ne00, s01, s11, ldc);
+                return false;
+            }
+        }
+    }
+#endif // GGML_USE_HIP
 
     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
@@ -4962,7 +5133,8 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
     // E-Means GPU-LRU expert cache keeps its streamed experts in GPU-mapped pinned host RAM
     static const bool emeans_host_cache = []() {
         const char * env = getenv("EMEANS_EXPERT_CACHE_RATIO");
-        if (!env || !env[0]) return false;
+        if (!env || !env[0]) env = "auto";
+        if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "OFF") == 0) return false;
         if (strcmp(env, "auto") == 0 || strcmp(env, "AUTO") == 0) return true;
         double v = atof(env);
         return v > 0.0 && v < 1.0;

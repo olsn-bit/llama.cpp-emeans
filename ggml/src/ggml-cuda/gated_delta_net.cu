@@ -345,6 +345,161 @@ gated_delta_net_f4_128_cuda(
     reinterpret_cast<float4 *>(state + state_off)[lane] = s;
 }
 
+// Fused Wave32 float4 decode/MTP GDN + post-GDN gated RMSNorm for S_v == 128, !KDA, !keep_rs_t, n_tokens <= 4:
+// 1 block per (head, seq), 16 warps (512 threads), each warp streams 8 columns one at a time (4 VGPRs for s),
+// stores attn_col*scale into 2 KB shared memory, then computes rms_norm(out, eps) * w * sigmoid(gate) -> norm_dst.
+template <bool replay>
+static __global__ void __launch_bounds__(512, 2)
+gated_delta_net_f4_128_norm_cuda(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ g,
+        const float * __restrict__ beta,
+        const float * __restrict__ curr_state,
+        float * __restrict__       state,
+        const float * __restrict__ norm_w,
+        const float * __restrict__ norm_gate,
+        float * __restrict__       norm_dst,
+        int64_t                    H,
+        int64_t                    n_tokens,
+        int64_t                    sq1,
+        int64_t                    sq2,
+        int64_t                    sq3,
+        int64_t                    sv1,
+        int64_t                    sv2,
+        int64_t                    sv3,
+        int64_t                    sb1,
+        int64_t                    sb2,
+        int64_t                    sb3,
+        int64_t                    sg1,
+        int64_t                    sg2,
+        int64_t                    sg3,
+        const uint3                neqk1_magic,
+        const uint3                rq3_magic,
+        float                      scale,
+        float                      norm_eps,
+        const gdn_replay_args      rep) {
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      lane     = threadIdx.x; // 0..31
+    const int      wid      = threadIdx.y; // 0..15
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t state_base = (int64_t)(sequence * H + h_idx) * 16384;
+
+    __shared__ float smem_attn[4][128];
+    __shared__ float smem_sq[4];
+
+    for (int col = wid; col < 128; col += 16) {
+        const int64_t state_off = state_base + (int64_t)col * 128;
+        float4 s = reinterpret_cast<const float4 *>(curr_state + state_off)[lane];
+
+        if constexpr (replay) {
+            const int     n_r = rep.n_rep[sequence];
+            const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;
+            const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1;
+            const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
+            for (int rt = 0; rt < n_r; rt++) {
+                const float4 kr       = reinterpret_cast<const float4 *>(pk + rt * rep.sk2)[lane];
+                const float  v_col    = pv[rt * rep.sv2 + col];
+                const float  g_val    = expf(pgb[rt * rep.sg2]);
+                const float  beta_val = pgb[(rep.n_pend + rt) * rep.sg2];
+
+                const float kv_partial = s.x * kr.x + s.y * kr.y + s.z * kr.z + s.w * kr.w;
+                const float kv_col     = warp_reduce_sum<32>(kv_partial);
+                const float delta_col  = (v_col - g_val * kv_col) * beta_val;
+
+                s.x = g_val * s.x + kr.x * delta_col;
+                s.y = g_val * s.y + kr.y * delta_col;
+                s.z = g_val * s.z + kr.z * delta_col;
+                s.w = g_val * s.w + kr.w * delta_col;
+            }
+            if (rep.keep) {
+                reinterpret_cast<float4 *>(state + state_off)[lane] = s;
+            }
+        }
+
+        for (int t = 0; t < n_tokens; t++) {
+            const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+            const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+            const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+
+            const int64_t gb_off   = sequence * sb3 + t * sb2 + h_idx * sb1;
+            const float   beta_val = beta[gb_off];
+            const float   g_raw    = g[gb_off];
+            const float   g_val    = expf(g_raw);
+
+            const float4 kr = reinterpret_cast<const float4 *>(k_t)[lane];
+            const float4 qr = reinterpret_cast<const float4 *>(q_t)[lane];
+
+            if constexpr (replay) {
+                if (rep.st[0] != nullptr) {
+                    if (col == 0 && h_idx < neqk1_magic.z) {
+                        float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * 128;
+                        reinterpret_cast<float4 *>(dk)[lane] = kr;
+                    }
+                    if (lane == 0) {
+                        rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * 128 + col] = v_t[col];
+                    }
+                    if (col == 0 && lane == 0) {
+                        rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_raw;
+                        rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+                    }
+                }
+            }
+
+            const float kv_partial = s.x * kr.x + s.y * kr.y + s.z * kr.z + s.w * kr.w;
+            const float kv_col     = warp_reduce_sum<32>(kv_partial);
+            const float delta_col  = (v_t[col] - g_val * kv_col) * beta_val;
+
+            s.x = g_val * s.x + kr.x * delta_col;
+            s.y = g_val * s.y + kr.y * delta_col;
+            s.z = g_val * s.z + kr.z * delta_col;
+            s.w = g_val * s.w + kr.w * delta_col;
+
+            const float attn_partial = s.x * qr.x + s.y * qr.y + s.z * qr.z + s.w * qr.w;
+            const float attn_col     = warp_reduce_sum<32, true>(attn_partial);
+
+            if (lane == 0) {
+                smem_attn[t][col] = attn_col * scale;
+            }
+        }
+
+        if (!(replay && rep.keep)) {
+            reinterpret_cast<float4 *>(state + state_off)[lane] = s;
+        }
+    }
+
+    __syncthreads();
+
+    const int tid = wid * 32 + lane;
+    for (int t = 0; t < n_tokens; t++) {
+        float val = 0.0f;
+        if (tid < 128) {
+            val = smem_attn[t][tid];
+            const float wsum = warp_reduce_sum<32>(val * val);
+            if (lane == 0) {
+                smem_sq[wid] = wsum;
+            }
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const float sum_sq  = smem_sq[0] + smem_sq[1] + smem_sq[2] + smem_sq[3];
+            const float inv_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + norm_eps);
+            const float g_val   = norm_gate[sequence * sg3 + t * sg2 + h_idx * sg1 + tid];
+            const float sig     = 1.0f / (1.0f + expf(-g_val));
+            float *     out_t   = norm_dst + ((sequence * n_tokens + t) * H + h_idx) * 128;
+            out_t[tid] = val * inv_rms * norm_w[tid] * sig;
+        }
+        if (t + 1 < n_tokens) {
+            __syncthreads();
+        }
+    }
+}
+
 template <bool KDA, bool keep_rs_t, bool replay = false>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -573,6 +728,32 @@ static void ggml_cuda_op_gated_delta_net_impl(
         S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
 #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
+
+    if (cache != nullptr && cache->norm_dst != nullptr) {
+        const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+        GGML_ASSERT(!kda && !keep_rs && S_v == 128 && warp_size == 32 && n_tokens <= 4);
+        const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+        const uint3 rq3_magic   = init_fastdiv_values(rq3);
+        dim3 norm_grid(H, n_seqs, 1);
+        dim3 norm_block(32, 16, 1);
+        const ggml_cuda_kernel_launch_params norm_params = ggml_cuda_kernel_launch_params(norm_grid, norm_block, 0, stream);
+        if (src_pend != nullptr) {
+            ggml_cuda_kernel_launch(gated_delta_net_f4_128_norm_cuda<true>, norm_params,
+                q_d, k_d, v_d, g_d, b_d, s_d, state_d,
+                cache->norm_w, cache->norm_gate, cache->norm_dst,
+                H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                cache->sg1, cache->sg2, cache->sg3,
+                neqk1_magic, rq3_magic, scale, cache->norm_eps, rep);
+        } else {
+            ggml_cuda_kernel_launch(gated_delta_net_f4_128_norm_cuda<false>, norm_params,
+                q_d, k_d, v_d, g_d, b_d, s_d, state_d,
+                cache->norm_w, cache->norm_gate, cache->norm_dst,
+                H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                cache->sg1, cache->sg2, cache->sg3,
+                neqk1_magic, rq3_magic, scale, cache->norm_eps, rep);
+        }
+        return;
+    }
 
     if (!src_pend) {
         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);

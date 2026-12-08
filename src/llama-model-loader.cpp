@@ -1484,7 +1484,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             static double emeans_cache_ratio = 0.0;
             std::call_once(emeans_auto_once, [&]() {
                 const char * env = getenv("EMEANS_EXPERT_CACHE_RATIO");
-                if (!env || !env[0]) return;
+                if (!env || !env[0]) env = "auto";
+                if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "OFF") == 0) return;
                 if (strcmp(env, "auto") == 0 || strcmp(env, "AUTO") == 0) {
                     if (!buft_dev) return;
                     size_t free_mem = 0, total_mem = 0;

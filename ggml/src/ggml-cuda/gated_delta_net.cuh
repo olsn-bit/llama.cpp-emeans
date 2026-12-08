@@ -10,6 +10,13 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     float * in_dst[4] = {};
     int64_t in_nb2[4] = {}; // token stride in elements
     int64_t in_nb3[4] = {}; // seq stride in elements
+
+    // optional fused post-GDN gated RMSNorm: rms_norm(out, eps) * w * sigmoid(gate) -> norm_dst
+    const float * norm_w    = nullptr;
+    const float * norm_gate = nullptr;
+    float *       norm_dst  = nullptr;
+    int64_t       sg1 = 0, sg2 = 0, sg3 = 0;
+    float         norm_eps  = 0.0f;
 };
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

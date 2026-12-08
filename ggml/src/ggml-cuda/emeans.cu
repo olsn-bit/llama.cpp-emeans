@@ -1,5 +1,6 @@
 #include "emeans.cuh"
 #include "emeans-invariants.h"
+#include "emeans_default_qwen4_profile.h"
 #include "ggml-cuda.h"
 
 #if defined(GGML_USE_HIP) || defined(__CUDACC__) || defined(GGML_USE_CUDA)
@@ -75,7 +76,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(__HIP_DEVICE_COMPILE__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #endif
 
@@ -380,6 +381,45 @@ struct EmLayerTriple {
     int32_t    * d_s_tott         = nullptr;
     int32_t    * d_s_wavnt        = nullptr;
 
+    // Dedicated FP16 (WHT128-rotated) x rows shared by {gate, up} of this triple. PHASE 1 writes it
+    // with em_f32_wht128_to_f16_moe_kernel, PHASE 2 (the other of gate/up, identical src1->data/shape/strides/rotation)
+    // reads it and skips the cast launch entirely. Static buffer + static grid => 100% HIP-Graph capturable.
+    __half *     d_x_f16     = nullptr;
+    size_t       d_x_f16_cap = 0;      // capacity in __half elements
+    const void * x_f16_src   = nullptr;
+    int          x_f16_ntok  = 0;
+    int          x_f16_ne11  = 0;
+    int          x_f16_K     = 0;
+    int64_t      x_f16_nb1   = 0;
+    int64_t      x_f16_nb2   = 0;
+    bool         x_f16_wht   = false;
+    bool         x_f16_valid = false;
+
+    bool ensure_x_f16(size_t elems) { return ensure_x_f16(elems, elems); }
+    // `reserve` fixes the capacity for the whole decode phase (4 rows) on the FIRST call, so a later graph
+    // captured with a different (still <= 4) n_tokens never reallocates => no hipMalloc during capture.
+    bool ensure_x_f16(size_t elems, size_t reserve) {
+        const size_t need = (reserve > elems) ? reserve : elems;
+        if (d_x_f16 && d_x_f16_cap >= need) return true;
+        if (d_x_f16) { (void)hipFree(d_x_f16); d_x_f16 = nullptr; d_x_f16_cap = 0; x_f16_valid = false; }
+        const size_t cap = (need + 1023) & ~(size_t)1023;
+        if (hipMalloc((void **)&d_x_f16, cap * sizeof(__half)) != hipSuccess) {
+            (void)hipGetLastError(); d_x_f16 = nullptr; d_x_f16_cap = 0; return false;
+        }
+        d_x_f16_cap = cap;
+        return true;
+    }
+    // PHASE-2 hit test: same src1 pointer + shape + strides + Hadamard => byte-identical FP16 rows, zero re-cast.
+    bool x_f16_ready(size_t elems, const void * src, int ntok, int ne11, int k, int64_t nb1, int64_t nb2, bool wht) const {
+        return d_x_f16 && x_f16_valid && d_x_f16_cap >= elems && x_f16_src == src &&
+               x_f16_ntok == ntok && x_f16_ne11 == ne11 && x_f16_K == k &&
+               x_f16_nb1 == nb1 && x_f16_nb2 == nb2 && x_f16_wht == wht;
+    }
+    void x_f16_set(const void * src, int ntok, int ne11, int k, int64_t nb1, int64_t nb2, bool wht) {
+        x_f16_src = src; x_f16_ntok = ntok; x_f16_ne11 = ne11; x_f16_K = k;
+        x_f16_nb1 = nb1; x_f16_nb2 = nb2; x_f16_wht = wht; x_f16_valid = true;
+    }
+
     void ensure_smart_bufs() {
         if (!d_s_pairs) {
             (void)hipMalloc((void **)&d_s_pairs, 256 * sizeof(uint32_t));
@@ -395,6 +435,7 @@ struct EmLayerTriple {
         if (d_s_wavt)  (void)hipFree(d_s_wavt);
         if (d_s_tott)  (void)hipFree(d_s_tott);
         if (d_s_wavnt) (void)hipFree(d_s_wavnt);
+        if (d_x_f16)   (void)hipFree(d_x_f16);
     }
 };
 
@@ -867,37 +908,77 @@ bool ggml_cuda_emeans_register_native(
                 if (e == hipSuccess) {
                     static std::once_flag prof_once;
                     static std::unordered_map<int, std::vector<int>> prof_by_layer;
+                    static bool prof_from_builtin = false;
                     std::call_once(prof_once, []() {
                         const char * ppath = getenv("EMEANS_EXPERT_PROFILE");
-                        if (!ppath || !ppath[0]) return;
-                        FILE * fp = fopen(ppath, "r");
-                        if (!fp) return;
-                        std::unordered_map<int, std::vector<std::pair<uint64_t, int>>> raw;
-                        int lay = 0, eid = 0; unsigned long long cnt = 0;
-                        while (fscanf(fp, "%d %d %llu", &lay, &eid, &cnt) == 3) raw[lay].push_back({(uint64_t)cnt, eid});
-                        fclose(fp);
-                        for (auto & kv : raw) {
-                            std::sort(kv.second.begin(), kv.second.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
-                            std::vector<int> ids; ids.reserve(kv.second.size());
-                            for (const auto & it : kv.second) ids.push_back(it.second);
-                            prof_by_layer[kv.first] = std::move(ids);
+                        if (ppath && ppath[0]) {
+                            if (strcmp(ppath, "none") == 0 || strcmp(ppath, "off") == 0 || strcmp(ppath, "0") == 0) {
+                                fprintf(stderr, "[emeans] expert profile disabled via EMEANS_EXPERT_PROFILE=%s\n", ppath);
+                                return;
+                            }
+                            FILE * fp = fopen(ppath, "r");
+                            if (!fp) return;
+                            std::unordered_map<int, std::vector<std::pair<uint64_t, int>>> raw;
+                            int lay = 0, eid = 0; unsigned long long cnt = 0;
+                            while (fscanf(fp, "%d %d %llu", &lay, &eid, &cnt) == 3) raw[lay].push_back({(uint64_t)cnt, eid});
+                            fclose(fp);
+                            for (auto & kv : raw) {
+                                std::sort(kv.second.begin(), kv.second.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                                std::vector<int> ids; ids.reserve(kv.second.size());
+                                for (const auto & it : kv.second) ids.push_back(it.second);
+                                prof_by_layer[kv.first] = std::move(ids);
+                            }
+                            fprintf(stderr, "[emeans] loaded expert profile '%s' (%zu layers)\n", ppath, prof_by_layer.size());
+                        } else {
+                            prof_from_builtin = true;
+                            for (int l = 0; l < EMEANS_DEFAULT_QWEN4_PROFILE_LAYERS; ++l) {
+                                std::vector<int> ids(EMEANS_DEFAULT_QWEN4_PROFILE_EXPERTS);
+                                for (int e = 0; e < EMEANS_DEFAULT_QWEN4_PROFILE_EXPERTS; ++e) {
+                                    ids[e] = (int) EMEANS_DEFAULT_QWEN4_PROFILE[l][e];
+                                }
+                                prof_by_layer[l] = std::move(ids);
+                            }
+                            fprintf(stderr, "[emeans] using built-in Qwen4 expert profile (%d layers; override via EMEANS_EXPERT_PROFILE)\n",
+                                    EMEANS_DEFAULT_QWEN4_PROFILE_LAYERS);
                         }
-                        fprintf(stderr, "[emeans] loaded expert profile '%s' (%zu layers)\n", ppath, prof_by_layer.size());
                     });
 
                     auto it_p = prof_by_layer.find(em->blk_id);
-                    const std::vector<int> * prof_ptr = (it_p != prof_by_layer.end() && !it_p->second.empty()) ? &it_p->second : nullptr;
+                    const bool builtin_match = !prof_from_builtin || (n_orig_experts == EMEANS_DEFAULT_QWEN4_PROFILE_EXPERTS);
+                    const std::vector<int> * prof_ptr = (builtin_match && it_p != prof_by_layer.end() && !it_p->second.empty()) ? &it_p->second : nullptr;
                     auto init_exps = em_build_init_exps(prof_ptr, reinterpret_cast<const int32_t *>(remap_ptr),
                                                         (int)n_orig_experts, (int)ne2, c_slots);
 
                     int n_pinned = 0;
                     if (mode == EM_MODE_LRU || mode == EM_MODE_SMART) {
                         if (prof_ptr && c_slots > 16) {
-                            double pr = 0.70;
-                            if (const char * pe = getenv("EMEANS_EXPERT_PIN_RATIO"); pe && pe[0]) {
-                                double v = atof(pe); if (v >= 0.0 && v <= 0.95) pr = v;
+                            // Pass 4a: the BUILT-IN default profile must not auto-pin slots (0.70 => 78/112 pinned
+                            // left only 34 dynamic LRU slots = -2.4..-3.8 t/s MTP-2 regression). Built-in profile is
+                            // now a warm-start PRELOAD only (pin_ratio 0.0 => 100% dynamic LRU); an explicit
+                            // EMEANS_EXPERT_PIN_RATIO is always honored, and external profile files keep 0.70.
+                            const char * pe = getenv("EMEANS_EXPERT_PIN_RATIO");
+                            const bool pin_env = (pe && pe[0]);
+                            double pr = prof_from_builtin ? 0.0 : 0.70;
+                            if (pin_env) { const double v = atof(pe); if (v >= 0.0 && v <= 0.95) pr = v; }
+                            n_pinned = (pr > 0.0) ? std::max(0, std::min(c_slots - 16, (int)((double)c_slots * pr + 0.5))) : 0;
+                            const char * pin_src = pin_env ? "EMEANS_EXPERT_PIN_RATIO"
+                                                : (prof_from_builtin ? "builtin profile = warm-start preload only"
+                                                                     : "external profile default");
+                            static std::mutex pin_log_mu;
+                            static std::vector<std::pair<int, int>> pin_logged;
+                            std::lock_guard<std::mutex> lk(pin_log_mu);
+                            bool seen = false;
+                            for (const auto & kv : pin_logged) if (kv.first == c_slots && kv.second == n_pinned) { seen = true; break; }
+                            if (!seen && pin_logged.size() < 8) {
+                                pin_logged.emplace_back(c_slots, n_pinned);
+                                fprintf(stderr, "[emeans] LRU cache: %d slots, %d pinned (pin_ratio=%.2f, %s) => %d dynamic LRU slots\n",
+                                        c_slots, n_pinned, pr, pin_src, c_slots - n_pinned);
                             }
-                            n_pinned = std::max(0, std::min(c_slots - 16, (int)((double)c_slots * pr + 0.5)));
+                        } else if (const char * pe2 = getenv("EMEANS_EXPERT_PIN_RATIO"); pe2 && pe2[0]) {
+                            static std::once_flag pin_warn_once;
+                            std::call_once(pin_warn_once, []() {
+                                fprintf(stderr, "[emeans] EMEANS_EXPERT_PIN_RATIO ignored: no matching expert profile\n");
+                            });
                         }
                     } else {
                         n_pinned = c_slots;
@@ -1640,6 +1721,41 @@ __device__ __forceinline__ int em_lru_pick_victim_strict(
     return victim; // -1 if all unpinned slots are active -> overflow Direct-Cold (preserves I-P1 & I-C3!)
 }
 
+// Warp-wide lexicographic (tick, slot) minimum: every lane of the 32-lane group ends up with the same
+// (best_t, best_s). Ties resolve to the LOWEST slot index, exactly like the serial scan above.
+__device__ __forceinline__ void em_warp_min_tick(uint64_t & best_t, int & best_s) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t ot = EM_SHFL_XOR(best_t, off);
+        const int      os = EM_SHFL_XOR(best_s, off);
+        if (os >= 0 && (best_s < 0 || ot < best_t || (ot == best_t && os < best_s))) { best_t = ot; best_s = os; }
+    }
+}
+
+// Wave32-parallel guard-checked LRU victim scan: O(cache_slots/32) instead of O(cache_slots) global loads.
+// Bit-identical victim selection to em_lru_pick_victim_strict (min tick, lowest slot index on ties,
+// skipping s < n_pinned and every active/pinned slot in pinned_mask). Requires the whole 32-lane group
+// to reach this call (no divergence around it) so the XOR shuffles stay in lockstep.
+__device__ __forceinline__ int em_lru_pick_victim_warp(
+    const uint64_t * __restrict__ slot_tick, const uint64_t pinned_mask[8], int cache_slots, int n_pinned)
+{
+    const int lane = threadIdx.x & 31;
+    uint64_t best_t = ~0ULL; int best_s = -1;
+    for (int s = n_pinned + lane; s < cache_slots; s += 32) {
+        if (s < 512 && (pinned_mask[s >> 6] & (1ULL << (s & 63)))) continue;
+        const uint64_t t = slot_tick[s];
+        if (best_s < 0 || t < best_t) { best_t = t; best_s = s; }
+    }
+    em_warp_min_tick(best_t, best_s);
+    return best_s; // -1 if all unpinned slots are active -> overflow Direct-Cold (preserves I-P1 & I-C3!)
+}
+
+// Pass 4a: the sequential id/LRU bookkeeping below is executed redundantly by all 32 lanes so the warp-parallel
+// victim scan (shuffles) never diverges; every lane computes the exact same values and writes the exact same
+// bytes (multi-lane stores of identical values are collapsed by the hardware), so each lane observes its own
+// Warp-parallel LRU resolve (blockDim.x == 32): lane 0 performs all global mutations and __syncthreads()
+// keeps all 32 lanes in strict lockstep before/after mutations so NVIDIA Volta+ ITS and AMD Wave32 both
+// observe identical state and enter em_lru_pick_victim_warp() together with zero races or deadlocks.
 __global__ void em_lru_resolve_kernel(
     const int32_t * __restrict__ ids, const int32_t * __restrict__ remap,
     int32_t * __restrict__ e2s, int32_t * __restrict__ s2e, uint64_t * __restrict__ stk, uint64_t * __restrict__ g_tick,
@@ -1647,33 +1763,54 @@ __global__ void em_lru_resolve_kernel(
     int32_t * __restrict__ n_misses_out, uint64_t * __restrict__ stats_hm,
     int n_used, int n_orig, int n_exp, int cache_slots, int n_pinned)
 {
-    if (threadIdx.x != 0) return;
+    const int lane = threadIdx.x & 31;
     uint64_t pmask[8] = {0,0,0,0,0,0,0,0};
     int32_t res[64]; uint64_t tick = g_tick[0], hits = 0, misses = 0;
     for (int u = 0; u < n_used; ++u) {
         int e = em_resolve_expert(ids[u], remap, n_orig, n_exp);
         res[u] = e;
         int s = e2s[e];
-        if (s >= 0) { stk[s] = ++tick; if (s < 512) pmask[s >> 6] |= (1ULL << (s & 63)); out_slots[u] = s; hits++; }
-        else out_slots[u] = -1;
+        if (s >= 0) {
+            ++tick;
+            if (lane == 0) { stk[s] = tick; out_slots[u] = s; }
+            if (s < 512) pmask[s >> 6] |= (1ULL << (s & 63));
+            hits++;
+        } else {
+            if (lane == 0) out_slots[u] = -1;
+        }
     }
+    __syncthreads();
     int nm = 0;
     for (int u = 0; u < n_used; ++u) {
         if (out_slots[u] >= 0) continue;
         int e = res[u];
-        if (e2s[e] >= 0) { out_slots[u] = e2s[e]; hits++; continue; }
-        int v = em_lru_pick_victim_strict(stk, pmask, cache_slots, n_pinned);
-        if (v < 0) {
-            out_slots[u] = -(e + 1); // Direct-Cold overflow: never evicts pinned or active!
-            misses++;
+        int cur_s = e2s[e];
+        if (cur_s >= 0) {
+            if (lane == 0) out_slots[u] = cur_s;
+            hits++;
+            __syncthreads();
             continue;
         }
-        int old_e = s2e[v]; if (old_e >= 0) e2s[old_e] = -1;
-        s2e[v] = e; e2s[e] = v; stk[v] = ++tick;
+        int v = em_lru_pick_victim_warp(stk, pmask, cache_slots, n_pinned);
+        if (v < 0) {
+            if (lane == 0) out_slots[u] = -(e + 1); // Direct-Cold overflow: never evicts pinned or active!
+            misses++;
+            __syncthreads();
+            continue;
+        }
+        ++tick;
         if (v < 512) pmask[v >> 6] |= (1ULL << (v & 63));
-        out_slots[u] = v; miss_exp[nm] = e; miss_slot[nm] = v; nm++; misses++;
+        if (lane == 0) {
+            int old_e = s2e[v]; if (old_e >= 0) e2s[old_e] = -1;
+            s2e[v] = e; e2s[e] = v; stk[v] = tick;
+            out_slots[u] = v; miss_exp[nm] = e; miss_slot[nm] = v;
+        }
+        nm++; misses++;
+        __syncthreads();
     }
-    g_tick[0] = tick; n_misses_out[0] = nm; stats_hm[0] += hits; stats_hm[1] += misses;
+    if (lane == 0) {
+        g_tick[0] = tick; n_misses_out[0] = nm; stats_hm[0] += hits; stats_hm[1] += misses;
+    }
 }
 
 // Single-wave guarded decode LRU resolver (BT=8, SHIFT=4): NEVER evicts pinned slots (I-P1)
@@ -1685,36 +1822,49 @@ __global__ void em_lru_resolve_decode_wave_kernel(
     uint2 * __restrict__ wave_tiles, int32_t * __restrict__ wave_nt_out, uint64_t * __restrict__ stats_hm,
     int cache_slots, int n_pinned)
 {
-    if (threadIdx.x != 0) return;
+    const int lane = threadIdx.x & 31;
     const int nt = total_tiles_ptr[0];
     uint64_t pmask[8] = {0,0,0,0,0,0,0,0};
     uint64_t tick = g_tick[0], hits = 0, misses = 0;
     for (int i = 0; i < nt; ++i) {
         const int e = (int)(all_tiles[i].x >> 4);
         const int s = e2s[e];
-        if (s >= 0) { stk[s] = ++tick; if (s < 512) pmask[s >> 6] |= (1ULL << (s & 63)); hits++; }
+        if (s >= 0) {
+            ++tick;
+            if (lane == 0) stk[s] = tick;
+            if (s < 512) pmask[s >> 6] |= (1ULL << (s & 63));
+            hits++;
+        }
     }
+    __syncthreads();
     int nm = 0;
     for (int i = 0; i < nt; ++i) {
         const int e = (int)(all_tiles[i].x >> 4);
         if (e2s[e] >= 0) continue;
-        const int v = em_lru_pick_victim_strict(stk, pmask, cache_slots, n_pinned);
+        const int v = em_lru_pick_victim_warp(stk, pmask, cache_slots, n_pinned);
         if (v >= 0) {
-            const int old_e = s2e[v]; if (old_e >= 0) e2s[old_e] = -1;
-            s2e[v] = e; e2s[e] = v; stk[v] = ++tick;
+            ++tick;
             if (v < 512) pmask[v >> 6] |= (1ULL << (v & 63));
-            miss_exp[nm] = e; miss_slot[nm] = v; nm++;
+            if (lane == 0) {
+                const int old_e = s2e[v]; if (old_e >= 0) e2s[old_e] = -1;
+                s2e[v] = e; e2s[e] = v; stk[v] = tick;
+                miss_exp[nm] = e; miss_slot[nm] = v;
+            }
+            nm++;
         }
         misses++;
+        __syncthreads();
     }
-    for (int i = 0; i < nt; ++i) {
+    for (int i = lane; i < nt; i += 32) {
         const uint2 ti = all_tiles[i];
         const int e = (int)(ti.x >> 4);
         const int s = e2s[e];
         if (s >= 0) wave_tiles[i] = make_uint2(((uint32_t)s << 4) | (ti.x & 15u), ti.y);
         else        wave_tiles[i] = make_uint2(0x80000000u | ti.x, ti.y); // Direct-Cold overflow!
     }
-    g_tick[0] = tick; n_misses_out[0] = nm; wave_nt_out[0] = nt; stats_hm[0] += hits; stats_hm[1] += misses;
+    if (lane == 0) {
+        g_tick[0] = tick; n_misses_out[0] = nm; wave_nt_out[0] = nt; stats_hm[0] += hits; stats_hm[1] += misses;
+    }
 }
 
 template <int SHIFT>
@@ -1784,11 +1934,90 @@ __global__ void em_lru_fill_misses_kernel(
 }
 
 // ============================================================================
+// 3c. Pass 4a: batched {gate, up, down} PCIe cold-fill (EM_MODE_SMART: ONE launch per layer triple)
+// ----------------------------------------------------------------------------
+// PHASE 1 of a layer triple resolves the shared miss list once; this kernel then streams every missed
+// expert of ALL THREE roles (4 planes each) straight from hipHostMallocMapped pinned host memory into
+// each role's VRAM LRU planes. PHASE 2/3 therefore launch NO fill at all (was 512 blocks x 3 roles x 40
+// layers of which 2/3 were pure waste, and the copies were serialised per role/plane).
+// The grid is a FIXED dim3(EM_FILL_BLOCKS, 1) and the miss count is read on the device from
+// n_misses_ptr[0] => 100% HIP-Graph capturable (no host sync, no shape-dependent launch); on a 0-miss
+// replay every block exits on its first instruction instead of 512 blocks x 3 roles being launched.
+struct EmFillTarget {
+    uint8_t *       d_cache  = nullptr; // VRAM LRU base of this role
+    const uint8_t * h_src[4] = {};      // per-plane PCIe-mapped host source of this role
+    uint64_t        d_off[4] = {};      // per-plane offset inside d_cache
+    uint64_t        eb[4]    = {};      // bytes per expert per plane (0 => plane unused)
+};
+
+static constexpr int EM_FILL_BLOCKS = 40; // 1 fixed workgroup per RDNA2 CU (gfx1031) => graph-safe dim
+
+// Shared alignment-gated vector copy of one (miss x plane) work unit: uint4 -> uint2 -> byte tail.
+// The byte path produces 100% identical results when the pointers/length are not 16B/8B aligned.
+static __device__ __forceinline__ void em_fill_copy_plane(
+    const uint8_t * __restrict__ s, uint8_t * __restrict__ d, uint64_t eb, uint64_t tid, uint64_t bd)
+{
+    if (((((uintptr_t)s | (uintptr_t)d) & 15ULL) == 0ULL) && ((eb & 15ULL) == 0ULL)) {
+        const uint64_t nu4 = eb >> 4, tbase = nu4 << 4;
+        const uint4 * __restrict__ s4 = reinterpret_cast<const uint4 *>(s);
+        uint4       * __restrict__ d4 = reinterpret_cast<uint4 *>(d);
+        uint64_t i = tid;
+        for (; i + 3 * bd < nu4; i += 4 * bd) { // 4 independent 16B loads in flight per thread
+            const uint4 a0 = s4[i], a1 = s4[i + bd], a2 = s4[i + 2 * bd], a3 = s4[i + 3 * bd];
+            d4[i] = a0; d4[i + bd] = a1; d4[i + 2 * bd] = a2; d4[i + 3 * bd] = a3;
+        }
+        for (; i < nu4; i += bd) d4[i] = s4[i];
+        if (eb != tbase && tid < (eb - tbase)) d[tbase + tid] = s[tbase + tid];
+    } else if ((((uintptr_t)s | (uintptr_t)d) & 7ULL) == 0ULL) {
+        const uint64_t nu2 = eb >> 3, tbase = nu2 << 3;
+        const uint2 * __restrict__ s2 = reinterpret_cast<const uint2 *>(s);
+        uint2       * __restrict__ d2 = reinterpret_cast<uint2 *>(d);
+        for (uint64_t i = tid; i < nu2; i += bd) d2[i] = s2[i];
+        if (eb != tbase && tid < (eb - tbase)) d[tbase + tid] = s[tbase + tid];
+    } else {
+        for (uint64_t i = tid; i < eb; i += bd) d[i] = s[i];
+    }
+}
+
+static inline EmFillTarget em_fill_target(const EmExpertCache & ca) {
+    EmFillTarget t{};
+    t.d_cache = ca.d_cache;
+    const EmPlanePack hp = ca.h_pack();
+    for (int p = 0; p < 4; ++p) {
+        t.h_src[p] = reinterpret_cast<const uint8_t *>(hp.p[p]);
+        t.d_off[p] = ca.d_plane_off[p];
+        t.eb[p]    = ca.exp_bytes[p];
+    }
+    return t;
+}
+
+__global__ void em_lru_fill_misses_triple_kernel(
+    const int32_t * __restrict__ miss_exp, const int32_t * __restrict__ miss_slot,
+    const int32_t * __restrict__ n_misses_ptr,
+    const EmFillTarget t0, const EmFillTarget t1, const EmFillTarget t2)
+{
+    const int nm = (n_misses_ptr != nullptr) ? n_misses_ptr[0] : 0;
+    if (nm <= 0) return; // 0-miss replay: every block exits immediately (no empty-block launch storm)
+    const int units = nm * 3 * 4; // (miss x role x plane) copied fully in parallel across the grid
+    const uint64_t bd = blockDim.x, tid = threadIdx.x;
+    for (int u = blockIdx.x; u < units; u += gridDim.x) {
+        const int p = u & 3;
+        const int mr = u >> 2, m = mr / 3, r = mr - m * 3;
+        const EmFillTarget & t = (r == 0) ? t0 : (r == 1) ? t1 : t2;
+        const uint64_t eb = t.eb[p];
+        const uint8_t * src = t.h_src[p];
+        if (!eb || !src || !t.d_cache) continue;
+        em_fill_copy_plane(src + (uint64_t)miss_exp[m] * eb,
+                           t.d_cache + t.d_off[p] + (uint64_t)miss_slot[m] * eb, eb, tid, bd);
+    }
+}
+
+// ============================================================================
 // 4. Zero-Stall Ring-Buffered Async CPU+GPU Fused Cold Engine (AVX2+FMA+F16C)
 // ============================================================================
 #if !defined(__HIP_DEVICE_COMPILE__)
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) || defined(_M_X64)
 static inline __attribute__((target("avx2,fma,f16c"))) float em_hsum256(__m256 v) {
     __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     s = _mm_add_ps(s, _mm_movehdup_ps(s));
@@ -2314,17 +2543,45 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
     if (do_prof) { pp.ensure_events(); (void)hipEventRecord(pp.ev[0], stream); }
 
     // Pre-cast x to FP16 (with optional Group-128 Hadamard rotation)
-    ggml_cuda_pool_alloc<__half> x_f16(ctx.pool(), (size_t)n_tokens * ne11 * K);
-    if (em->hadamard && (K % 128 == 0)) {
-        em_f32_wht128_to_f16_moe_kernel<<<dim3(K / 128, ne11, n_tokens), 128, 0, stream>>>(
-            (const float *)src1->data, x_f16.get(), K, ne11, n_tokens, x_nb1, x_nb2);
+    // Pass 4a: in EM_MODE_SMART decode, gate & up of the same EmLayerTriple receive the exact same
+    // src1->data (x_f32). PHASE 1 writes a dedicated per-triple FP16 buffer; PHASE 2 (the other of
+    // gate/up) reads that same buffer and skips the cast launch entirely (was 40 redundant launches/tok
+    // on std decode, 80 on MTP-2). 100% HIP-Graph safe: buffer + grid are static, and on every replay
+    // PHASE 1 re-executes the cast in-stream before PHASE 2 reads it. `down` is never deduped (its src1
+    // is silu(gate)*up => different pointer/content, so it always runs its own cast).
+    const bool   x_wht   = em->hadamard && (K % 128 == 0);
+    const size_t x_elems = (size_t)n_tokens * (size_t)ne11 * (size_t)K;
+    const int    P_x     = n_tokens * n_used;
+    EmLayerTriple * tr_x = nullptr;
+    // Exactly the preconditions of the smart single-wave triple branch below, so the dedup can never
+    // desync from the branch that actually consumes x_h2 (any other path keeps its own cast).
+    if (em->cache && em->cache->mode == EM_MODE_SMART && n_tokens <= 4 && P_x <= 256 && n_experts <= 256 &&
+        (em->role == 1 || em->role == 2) && em->blk_id >= 0) {
+        auto & stx = emns_state();
+        auto itx = stx.layer_triples.find(em->blk_id);
+        if (itx != stx.layer_triples.end() && itx->second.smart_ok) tr_x = &itx->second;
+    }
+    // PHASE-2 test mirrors the smart-triple branch below: same ids, and this is the 2nd of {gate, up}.
+    const bool x_phase2 = tr_x && tr_x->smart_active && tr_x->smart_ids == ids->data &&
+                          (em->role == 1 || em->role == 2) && em->role != tr_x->smart_first_role;
+    ggml_cuda_pool_alloc<__half> x_f16(ctx.pool(), x_elems);
+    __half * x_f16_ptr = x_f16.get();
+    if (x_phase2 && tr_x->x_f16_ready(x_elems, src1->data, n_tokens, ne11, K, x_nb1, x_nb2, x_wht)) {
+        x_f16_ptr = tr_x->d_x_f16; // reuse PHASE 1's WHT128 FP16 rows: zero kernel launches here
     } else {
-        em_f32_to_f16_moe_kernel<<<dim3((K + 255) / 256, ne11, n_tokens), 256, 0, stream>>>(
-            (const float *)src1->data, x_f16.get(), K, ne11, n_tokens, x_nb1, x_nb2);
+        if (tr_x && tr_x->ensure_x_f16(x_elems, (size_t)4 * (size_t)ne11 * (size_t)K)) x_f16_ptr = tr_x->d_x_f16;
+        if (x_wht) {
+            em_f32_wht128_to_f16_moe_kernel<<<dim3(K / 128, ne11, n_tokens), 128, 0, stream>>>(
+                (const float *)src1->data, x_f16_ptr, K, ne11, n_tokens, x_nb1, x_nb2);
+        } else {
+            em_f32_to_f16_moe_kernel<<<dim3((K + 255) / 256, ne11, n_tokens), 256, 0, stream>>>(
+                (const float *)src1->data, x_f16_ptr, K, ne11, n_tokens, x_nb1, x_nb2);
+        }
+        if (tr_x && x_f16_ptr == tr_x->d_x_f16) tr_x->x_f16_set(src1->data, n_tokens, ne11, K, x_nb1, x_nb2, x_wht);
     }
     if (do_prof) (void)hipEventRecord(pp.ev[1], stream);
 
-    const uint32_t * x_h2 = reinterpret_cast<const uint32_t *>(x_f16.get());
+    const uint32_t * x_h2 = reinterpret_cast<const uint32_t *>(x_f16_ptr);
 
     // ========================================================================
     // Cached MoE Path (Hybrid Fused CPU+GPU, Direct-Cold PCIe, or Guarded LRU)
@@ -2404,13 +2661,15 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
             // Single-stream shared decode for {gate, up, down} triple (n_tokens <= 4, P <= 256, 100% HIP-Graph!)
             const int P = n_tokens * n_used;
             if (tr && P <= 256 && n_experts <= 256 && em->role >= 1 && em->role <= 3) {
-                const int fill_y = (n_tokens == 1) ? n_used : std::max(1, std::min(P, c.cache_slots - c.n_pinned));
-
-                auto launch_fill = [&](EmExpertCache & dst_c, const EmExpertCache & ref_c) {
-                    em_lru_fill_misses_kernel<<<dim3(64, fill_y), 256, 0, stream>>>(
-                        dst_c.d_cache, ref_c.d_miss_exp, ref_c.d_miss_slot, ref_c.d_n_misses, dst_c.h_pack(),
-                        dst_c.d_plane_off[0], dst_c.d_plane_off[1], dst_c.d_plane_off[2], dst_c.d_plane_off[3],
-                        dst_c.exp_bytes[0], dst_c.exp_bytes[1], dst_c.exp_bytes[2], dst_c.exp_bytes[3]);
+                // Pass 4a: ONE batched {gate, up, down} cold-fill, launched right after the shared resolve in
+                // PHASE 1 (PHASE 2/3 launch no fill at all: the same miss list already filled all 3 role caches).
+                // Fixed grid dim3(EM_FILL_BLOCKS, 1) + on-device miss count => 100% HIP-Graph capturable.
+                auto launch_fill_triple = [&](const EmExpertCache & ref_c) {
+                    if (!tr->up || !tr->gate || !tr->down) return;
+                    if (!tr->up->cache || !tr->gate->cache || !tr->down->cache) return;
+                    em_lru_fill_misses_triple_kernel<<<dim3(EM_FILL_BLOCKS, 1), 256, 0, stream>>>(
+                        ref_c.d_miss_exp, ref_c.d_miss_slot, ref_c.d_n_misses,
+                        em_fill_target(*tr->up->cache), em_fill_target(*tr->gate->cache), em_fill_target(*tr->down->cache));
                 };
                 auto launch_compute = [&](const EmExpertCache & ref_c) {
                     if (n_tokens == 1) {
@@ -2460,7 +2719,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                     }
                     if (do_prof) (void)hipEventRecord(pp.ev[3], stream);
 
-                    launch_fill(c, c);
+                    launch_fill_triple(c);
                     if (do_prof) (void)hipEventRecord(pp.ev[4], stream);
                     launch_compute(c);
 
@@ -2490,7 +2749,6 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                 {
                     // PHASE 2/3 (second of gate/up, and down): reuse canonical miss list & tiles, 0 redundant resolve!
                     const EmExpertCache & ref_c = *tr->canon_t->cache;
-                    launch_fill(c, ref_c);
                     if (do_prof) (void)hipEventRecord(pp.ev[4], stream);
                     launch_compute(ref_c);
                     if (em->role == 3) tr->smart_active = false;

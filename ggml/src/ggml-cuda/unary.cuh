@@ -97,6 +97,12 @@ void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scal
 
 void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add_node, ggml_tensor * softplus_node, ggml_tensor * mul_node);
 
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate_src, const ggml_tensor * mul_other, const ggml_tensor * add_other, ggml_tensor * dst);
+
+void ggml_cuda_op_ple_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst, float scale, float bias, float clamp_min, float clamp_max);
+
+void ggml_cuda_op_ple_conv_silu_add_add(ggml_backend_cuda_context & ctx, const ggml_tensor * padded, const ggml_tensor * w, const ggml_tensor * gated, const ggml_tensor * hidden, ggml_tensor * dst, int64_t kern, int64_t dil, int64_t n_seq_tokens, int64_t hc_dim, int64_t n_seqs);
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {

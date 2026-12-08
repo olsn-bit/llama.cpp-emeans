@@ -253,7 +253,7 @@ private:
     void output_reorder();
 
     // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
-    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span, ggml_backend_sched_t sched);
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
@@ -292,13 +292,34 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // the previous graph result for the current ubatch: with or without outputs
+    size_t gf_res_prev_idx() const { return n_outputs > 0 ? 1 : 0; }
+
+    // the scheduler that serves the given graph arena. arena 0 always has one, arena 1 only for graphs that are
+    // small enough that a second set of compute buffers is affordable (see `scheds`)
+    ggml_backend_sched_t sched_for(size_t arena) const {
+        return scheds[arena] ? scheds[arena].get() : scheds[0].get();
+    }
+
+    // the scheduler that owns the graph of the given graph result
+    ggml_backend_sched_t sched_of(const llm_graph_result * res) const {
+        return sched_for(res == gf_res_prev[1].get() ? 1 : 0);
+    }
+
+    // drop the cached graphs of both arenas together with the splits that their schedulers hold
+    void gf_res_prev_reset();
+
+    // create the second scheduler, see `scheds`
+    void sched_alt_new();
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                ggml_backend_sched_t   sched) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -408,7 +429,13 @@ private:
 
     std::vector<swap_info> output_swaps;
 
-    ggml_backend_sched_ptr sched;
+    // one scheduler per graph arena (see `gf_res_prev`): each one owns its compute buffers, the splits of its
+    // graph and therefore also the backend graph captures (CUDA/HIP). this way a context that alternates
+    // between a graph with and one without outputs, e.g. the MTP draft model, never has to re-schedule or
+    // re-allocate anything - the backends replay their captured graphs.
+    // a second scheduler doubles the compute buffers of the context, so it is only created for graphs that
+    // are small: the MTP head (n_layer_nextn layers, e.g. a single blk.40) or a small draft model
+    std::array<ggml_backend_sched_ptr, 2> scheds;
 
     sched_params sched_params_cur;
 
@@ -461,7 +488,9 @@ private:
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
-    llm_graph_result * gf_res_prev_active = nullptr;
+    // whether the scheduler of each arena still holds the splits of that arena's cached graph. a scheduler with
+    // only one arena reuses the graph only while it is the most recently allocated one, see process_ubatch()
+    std::array<bool, 2> sched_holds_graph = {};
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

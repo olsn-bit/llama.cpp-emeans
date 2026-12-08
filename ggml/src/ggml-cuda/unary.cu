@@ -841,6 +841,108 @@ void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor 
         (float *) mul_node->data, ne0, sx1, k);
 }
 
+/* fused sigmoid + mul + add: dst[row, col] = add_other[row, col] + mul_other[row, col] * sigmoid(gate[row]) */
+
+static __global__ void sigmoid_mul_add_f32(
+        const float * __restrict__ gate, const float * __restrict__ mul_other,
+        const float * __restrict__ add_other, float * __restrict__ dst,
+        int64_t ne0, int64_t gate_ne0, int64_t k) {
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const int64_t row = i / ne0;
+    const int64_t col = i - row * ne0;
+    const float g = gate_ne0 == 1 ? gate[row] : gate[row * gate_ne0 + col];
+    dst[i] = add_other[i] + mul_other[i] * op_sigmoid(g);
+}
+
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate_src, const ggml_tensor * mul_other, const ggml_tensor * add_other, ggml_tensor * dst) {
+    GGML_ASSERT(gate_src->type == GGML_TYPE_F32 && mul_other->type == GGML_TYPE_F32 &&
+                add_other->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(gate_src) && ggml_is_contiguous(mul_other) &&
+                ggml_is_contiguous(add_other) && ggml_is_contiguous(dst));
+
+    const int64_t k        = ggml_nelements(dst);
+    const int64_t ne0      = dst->ne[0];
+    const int64_t gate_ne0 = gate_src->ne[0];
+
+    const int block = 256;
+    const int num_blocks = (int) ((k + block - 1) / block);
+    sigmoid_mul_add_f32<<<num_blocks, block, 0, ctx.stream()>>>(
+        (const float *) gate_src->data, (const float *) mul_other->data,
+        (const float *) add_other->data, (float *) dst->data, ne0, gate_ne0, k);
+}
+
+/* fused PLE signed-sqrt sigmoid gate: sigmoid(sgn(x) * sqrt(clamp(abs(x), min, max))), x = src * scale + bias */
+
+static __global__ void ple_gate_f32(
+        const float * __restrict__ src, float * __restrict__ dst,
+        int64_t k, float scale, float bias, float clamp_min, float clamp_max) {
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    const float x   = src[i] * scale + bias;
+    const float mag = sqrtf(fminf(fmaxf(fabsf(x), clamp_min), clamp_max));
+    const float sgn = (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+    dst[i] = op_sigmoid(sgn * mag);
+}
+
+void ggml_cuda_op_ple_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * dst, float scale, float bias, float clamp_min, float clamp_max) {
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst));
+
+    const int64_t k = ggml_nelements(dst);
+    const int block = 256;
+    const int num_blocks = (int) ((k + block - 1) / block);
+    ple_gate_f32<<<num_blocks, block, 0, ctx.stream()>>>(
+        (const float *) src->data, (float *) dst->data, k, scale, bias, clamp_min, clamp_max);
+}
+
+/* fused PLE dilated depthwise conv1d + silu + 2x residual add */
+
+static __global__ void ple_conv_silu_add_add_f32(
+        const float * __restrict__ padded, const float * __restrict__ w,
+        const float * __restrict__ gated, const float * __restrict__ hidden,
+        float * __restrict__ dst,
+        int64_t padded_stride, int64_t kern, int64_t dil,
+        int64_t n_seq_tokens, int64_t hc_dim, int64_t k_total) {
+    const int64_t idx = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx >= k_total) {
+        return;
+    }
+    const int64_t c   = idx % hc_dim;
+    const int64_t tmp = idx / hc_dim;
+    const int64_t t   = tmp % n_seq_tokens;
+    const int64_t s   = tmp / n_seq_tokens;
+
+    const float * p_row = padded + (s * hc_dim + c) * padded_stride + t;
+    const float * w_row = w + c * kern;
+
+    float acc = 0.0f;
+    for (int64_t k = 0; k < kern; ++k) {
+        acc += w_row[k] * p_row[k * dil];
+    }
+    dst[idx] = hidden[idx] + (gated[idx] + op_silu(acc));
+}
+
+void ggml_cuda_op_ple_conv_silu_add_add(ggml_backend_cuda_context & ctx, const ggml_tensor * padded, const ggml_tensor * w, const ggml_tensor * gated, const ggml_tensor * hidden, ggml_tensor * dst, int64_t kern, int64_t dil, int64_t n_seq_tokens, int64_t hc_dim, int64_t n_seqs) {
+    GGML_ASSERT(padded->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                gated->type == GGML_TYPE_F32 && hidden->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(w) && ggml_is_contiguous(gated) &&
+                ggml_is_contiguous(hidden) && ggml_is_contiguous(dst));
+
+    const int64_t padded_stride = padded->nb[2] / sizeof(float);
+    const int64_t k_total       = n_seqs * n_seq_tokens * hc_dim;
+    const int block = 256;
+    const int num_blocks = (int) ((k_total + block - 1) / block);
+    ple_conv_silu_add_add_f32<<<num_blocks, block, 0, ctx.stream()>>>(
+        (const float *) padded->data, (const float *) w->data,
+        (const float *) gated->data, (const float *) hidden->data,
+        (float *) dst->data, padded_stride, kern, dil, n_seq_tokens, hc_dim, k_total);
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
