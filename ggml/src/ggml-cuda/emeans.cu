@@ -2018,14 +2018,22 @@ __global__ void em_lru_fill_misses_triple_kernel(
 #if !defined(__HIP_DEVICE_COMPILE__)
 
 #if defined(__x86_64__) || defined(_M_X64)
-static inline __attribute__((target("avx2,fma,f16c"))) float em_hsum256(__m256 v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#  define EM_TARGET_AVX2_FMA_F16C
+#  define EM_TARGET_AVX2_FMA
+#else
+#  define EM_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c")))
+#  define EM_TARGET_AVX2_FMA      __attribute__((target("avx2,fma")))
+#endif
+
+static inline EM_TARGET_AVX2_FMA_F16C float em_hsum256(__m256 v) {
     __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     s = _mm_add_ps(s, _mm_movehdup_ps(s));
     s = _mm_add_ss(s, _mm_movehl_ps(s, s));
     return _mm_cvtss_f32(s);
 }
 
-static __attribute__((target("avx2,fma,f16c"))) void em_cpu_f16_to_f32(const uint16_t * src, float * dst, int K) {
+static EM_TARGET_AVX2_FMA_F16C void em_cpu_f16_to_f32(const uint16_t * src, float * dst, int K) {
     int i = 0;
     for (; i + 8 <= K; i += 8) {
         _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(src + i))));
@@ -2033,7 +2041,7 @@ static __attribute__((target("avx2,fma,f16c"))) void em_cpu_f16_to_f32(const uin
     for (; i < K; ++i) dst[i] = ggml_fp16_to_fp32((ggml_fp16_t)src[i]);
 }
 
-static __attribute__((target("avx2,fma,f16c"))) void em_cpu_round_f16_inplace(float * x, int K) {
+static EM_TARGET_AVX2_FMA_F16C void em_cpu_round_f16_inplace(float * x, int K) {
     int i = 0;
     for (; i + 8 <= K; i += 8) {
         __m256 v = _mm256_loadu_ps(x + i);
@@ -2043,7 +2051,7 @@ static __attribute__((target("avx2,fma,f16c"))) void em_cpu_round_f16_inplace(fl
     for (; i < K; ++i) x[i] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x[i]));
 }
 
-static __attribute__((target("avx2,fma"))) void em_cpu_wht128_inplace(float * x, int K) {
+static EM_TARGET_AVX2_FMA void em_cpu_wht128_inplace(float * x, int K) {
     const __m256 inv = _mm256_set1_ps(0.08838834764831845f);
     for (int base = 0; base < K; base += 128) {
         __m256 v[16];
@@ -2072,7 +2080,7 @@ static __attribute__((target("avx2,fma"))) void em_cpu_wht128_inplace(float * x,
 
 // 4-way vpshufb + F16C vcvtph2ps Q6_G64 GEMV/GEMM: saturates 100% of DDR4-3200 (36.1 GB/s M=1, 93 GB/s eff M=3!)
 template <int M>
-static __attribute__((target("avx2,fma,f16c"))) void em_cpu_q6_g64_rows_m(
+static EM_TARGET_AVX2_FMA_F16C void em_cpu_q6_g64_rows_m(
     const uint8_t * __restrict__ lo4_exp, const uint8_t * __restrict__ hi2_exp,
     const uint16_t * __restrict__ sc_exp, const uint16_t * __restrict__ lut16,
     const float * const * x_ptrs, float ** y_ptrs, int N, int K, int is_w13, int r0, int r1)
@@ -2147,7 +2155,7 @@ static __attribute__((target("avx2,fma,f16c"))) void em_cpu_q6_g64_rows_m(
 
 // 1-way vpshufb + F16C vcvtph2ps Q4_G64 GEMV/GEMM (all 16 LUT entries fit in 2 registers!)
 template <int M>
-static __attribute__((target("avx2,fma,f16c"))) void em_cpu_q4_g64_rows_m(
+static EM_TARGET_AVX2_FMA_F16C void em_cpu_q4_g64_rows_m(
     const uint8_t * __restrict__ lo4_exp, const uint16_t * __restrict__ sc_exp, const uint16_t * __restrict__ lut16,
     const float * const * x_ptrs, float ** y_ptrs, int N, int K, int is_w13, int r0, int r1)
 {
