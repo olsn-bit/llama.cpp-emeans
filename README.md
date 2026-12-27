@@ -10,14 +10,14 @@ Prebuilt and source-ready [`llama.cpp`](https://github.com/ggml-org/llama.cpp) i
 
 ## Download Latest Release
 
-Get the latest prebuilt archive from **[GitHub Releases (`v0.6.0-emeans`)](https://github.com/olsn-bit/llama.cpp-emeans/releases/latest)**:
+Get the latest prebuilt archive from **[GitHub Releases (`v0.6.1-emeans`)](https://github.com/olsn-bit/llama.cpp-emeans/releases/latest)**:
 
 | OS | GPU | Archive | Server Binary |
 | --- | --- | --- | --- |
-| Windows (x64) | **NVIDIA** | `llama-emeans-v0.6.0-emeans-win-cuda-12.4-x64.zip` | `.\llama-server.exe` |
-| Windows (x64) | **AMD** | `llama-emeans-v0.6.0-emeans-win-rocm-x64.zip` | `.\bin\llama-server.exe` |
-| Linux (x64) | **NVIDIA** | `llama-emeans-v0.6.0-emeans-ubuntu-cuda-12.8-x64.tar.gz` | `./llama-server` |
-| Linux (x64) | **AMD** | `llama-emeans-v0.6.0-emeans-ubuntu-rocm-x64.tar.gz` | `./llama-server` |
+| Windows (x64) | **NVIDIA** | `llama-emeans-v0.6.1-emeans-win-cuda-12.4-x64.zip` | `.\llama-server.exe` |
+| Windows (x64) | **AMD** | `llama-emeans-v0.6.1-emeans-win-rocm-x64.zip` | `.\bin\llama-server.exe` |
+| Linux (x64) | **NVIDIA** | `llama-emeans-v0.6.1-emeans-ubuntu-cuda-12.8-x64.tar.gz` | `./llama-server` |
+| Linux (x64) | **AMD** | `llama-emeans-v0.6.1-emeans-ubuntu-rocm-x64.tar.gz` | `./llama-server` |
 
 ---
 
