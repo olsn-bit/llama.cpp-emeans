@@ -567,10 +567,11 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
-#else
-    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
+    if (width == WARP_SIZE) {
+        return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
+    }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
 }
 
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
@@ -637,6 +638,33 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 
 template<typename T, int width = WARP_SIZE>
 static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
+    static_assert(width <= ggml_cuda_get_physical_warp_size(), "width must not exceed the physical warp size");
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float> && (width == 32 || width == 64)) {
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_1, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_2, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_4, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_8, 0xf, false>(x);
+
+#if defined(GCN) || defined(CDNA)
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, 0xa, false>(x);
+        if constexpr (width == 64) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, 0xc, false>(x);
+        }
+#else
+        // Propagate the previous 16-lane row sum to rows 1 and 3.
+        const float sum_16 = __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0xffffffffu, 0xffffffffu, false, false));
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xa, false>(sum_16);
+
+        if constexpr (width == 64) {
+            // Propagate the lower 32-lane sum to rows 2 and 3.
+            const float sum_32 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 31));
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xc, false>(sum_32);
+        }
+#endif // defined(GCN) || defined(CDNA)
+        return x;
+    }
+#endif // defined(GGML_USE_HIP)
     const int lane_id = threadIdx.x % width;
 #pragma unroll
     for (int offset = 1; offset < width; offset <<= 1) {
@@ -850,6 +878,42 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 #endif // defined(GGML_USE_HIP)
 }
 
+#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4))
+#define GGML_HIP_DOT8_AVAILABLE 1
+#else
+#define GGML_HIP_DOT8_AVAILABLE 0
+#endif
+
+static __device__ __forceinline__ int ggml_cuda_sdot8(const int a, const int b, int c) {
+#if GGML_HIP_DOT8_AVAILABLE
+    return __builtin_amdgcn_sdot8(a, b, c, false);
+#else
+    GGML_UNUSED_VARS(a, b);
+    return c;
+#endif
+}
+
+static __device__ __forceinline__ uint32_t ggml_cuda_udot8(const uint32_t a, const uint32_t b, uint32_t c) {
+#if GGML_HIP_DOT8_AVAILABLE
+    return __builtin_amdgcn_udot8(a, b, c, false);
+#else
+    GGML_UNUSED_VARS(a, b);
+    return c;
+#endif
+}
+
+// Lossless 4-bit nibble-plane packing for pairs of int8_t words (y_lo, y_hi):
+// Transforms y in [-128, 127] to y_u = y + 128 in [0, 255] via XOR 0x80, then packs:
+//   yh[2i+0] = y_lo[i] >> 4,   yh[2i+1] = y_hi[i] >> 4
+//   yl[2i+0] = y_lo[i] & 0xF,  yl[2i+1] = y_hi[i] & 0xF
+static __device__ __forceinline__ void ggml_hip_pack_u8_pair_to_u4(
+        const uint32_t u0_s8, const uint32_t u1_s8, uint32_t & yh, uint32_t & yl) {
+    const uint32_t u0 = u0_s8 ^ 0x80808080u;
+    const uint32_t u1 = u1_s8 ^ 0x80808080u;
+    yh = ((u0 >> 4) & 0x0F0F0F0Fu) | (u1 & 0xF0F0F0F0u);
+    yl = (u0 & 0x0F0F0F0Fu) | ((u1 & 0x0F0F0F0Fu) << 4);
+}
+
 static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const float v, const float u) {
     acc += v*u;
 }
@@ -988,13 +1052,14 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
         return NAN;
     }
 
-    const int exp = (magnitude >> 3) & 0x0F;
-    const int man = magnitude & 0x07;
+    const uint32_t exp = (magnitude >> 3) & 0x0F;
+    const uint32_t man = magnitude & 0x07;
     float value;
     if (exp == 0) {
-        value = ldexpf((float) man, -9);
+        value = (float) man * (1.0f / 512.0f);
     } else {
-        value = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
+        const uint32_t bits = ((exp + 120u) << 23) | (man << 20);
+        memcpy(&value, &bits, sizeof(value));
     }
     return x & 0x80 ? -value : value;
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -1439,6 +1504,9 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// defined in internal-ops.cuh
+struct ggml_cuda_internal_async;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1476,6 +1544,7 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+    std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
     ~ggml_backend_cuda_context();
 

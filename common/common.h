@@ -20,6 +20,11 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <new>
+
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -182,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
     COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, // LiliCorr speculative decoding (DFlash + scorer)
+    COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, // SoloSpec two-pass LoRA diffusion self-drafting
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,   // simple self-speculative decoding based on n-grams
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
@@ -371,6 +377,12 @@ struct common_params_speculative_draft {
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
 
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+
+    std::string solospec_lora_path;                  // GGUF LoRA adapter for SoloSpec Pass 1 drafting
+    float       solospec_lora_scale = 1.0f;          // LoRA scale during Pass 1 (Pass 2 always uses 0.0)
+    llama_token solospec_mask_id = LLAMA_TOKEN_NULL; // optional mask token override (default: fim_pad/pad/eos)
+    bool        solospec_force = false;              // bypass Auto Rules 1 & 2 hardware probe
+    float       solospec_max_ratio = 2.5f;           // Auto Rule 2 cutoff: enable when tw/t1 <= max_ratio
 };
 
 struct common_params_speculative_ngram_mod {
@@ -421,8 +433,9 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC;
         });
 
         return needs_rs_seq ? draft.n_max : 0u;
@@ -617,8 +630,8 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
-    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-    float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -702,7 +715,6 @@ struct common_params {
 
     // UI configs
     bool ui = true;
-    bool ui_agent = false; // agent mode in Llama Chat, no server tools and no MCP proxy
     bool ui_mcp_proxy = false;
     bool ui_mcp_proxy_allow_private_urls = false; // allow the MCP CORS proxy to reach local or private addresses
     std::string ui_config_json;
@@ -728,6 +740,7 @@ struct common_params {
     int models_memory_margin = 0;       // MiB of device memory to keep free when loading models (0 = no memory accounting)
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+    std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
 
     bool log_json = false;
 
@@ -1003,6 +1016,7 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
     COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
+    COMMON_DECISION_TYPE_NEMOTRON_DECISION, // option logits at the final mask of a bidirectional read
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
@@ -1016,6 +1030,7 @@ struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
+    bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
@@ -1336,6 +1351,21 @@ struct common_no_init_allocator : std::allocator<T> {
     template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
 
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+
+#if defined(__APPLE__)
+    // libmalloc can keep freed pages in the process footprint, munmap returns them at once
+    T * allocate(size_t n) {
+        void * p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        return (T *) p;
+    }
+
+    void deallocate(T * p, size_t n) {
+        munmap(p, n * sizeof(T));
+    }
+#endif
 };
 
 // sequence state data, filled by llama_state_seq_get_data_ext()

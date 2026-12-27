@@ -204,6 +204,7 @@ void ggml_cuda_mul_mat_q(
 
     const int    id    = ggml_cuda_get_device();
     const int    cc    = ggml_cuda_info().devices[id].cc;
+    const int    nsm   = ggml_cuda_info().devices[id].nsm;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
 
     const size_t ts_src0 = ggml_type_size(src0->type);
@@ -262,6 +263,22 @@ void ggml_cuda_mul_mat_q(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+        if (!ids && GGML_CUDA_CC_IS_RDNA2(cc) && J_best == 64) {
+            // On HIP RDNA2, nsm reports WGPs (40 on Navi 21 = 80 physical CUs) and stream-k is disabled.
+            // Stepping J from 32 (I=64) to 64 (I=128) at ncols ~ 64 drops 2048..6144-row grids to 16..48 blocks,
+            // leaving 40%..80% of the 80 CUs idle; keep J=32 (4x blocks) when J=64 cannot fill all CUs.
+            const int ncu_rdna2 = 2 * nsm;
+            const ggml_cuda_mmq_config cfg64 = ggml_cuda_mmq_get_config(src0->type, 64, fallback, cc, prec_src1);
+            const int64_t I_dst64 = gate ? cfg64.I / 2 : cfg64.I;
+            const int64_t ntiles64 = ((ncols_opt + 63) / 64) * ((ne01 + I_dst64 - 1) / I_dst64) * ne12 * ne13;
+            if (ntiles64 < ncu_rdna2) {
+                const ggml_cuda_mmq_config cfg32 = ggml_cuda_mmq_get_config(src0->type, 32, fallback, cc, prec_src1);
+                if (cfg32.type != GGML_TYPE_COUNT && cfg32.I < cfg64.I && mmq_get_nbytes_shared(cfg32, cc) <= smpbo) {
+                    J_best = 32;
+                    nthreads_best = cfg32.nthreads;
+                }
+            }
+        }
     }
     GGML_ASSERT(J_best > 0);
 
@@ -340,7 +357,7 @@ void ggml_cuda_mul_mat_q(
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 

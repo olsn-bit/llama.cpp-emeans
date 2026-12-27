@@ -403,7 +403,9 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     }
 #else
     GGML_UNUSED_VARS(a);
+#if !defined(RDNA2)
     NO_DEVICE_CODE;
+#endif
 #endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 }
 

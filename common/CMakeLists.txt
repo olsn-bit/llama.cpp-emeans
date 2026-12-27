@@ -111,6 +111,8 @@ add_library(${TARGET}
     sampling.h
     speculative.cpp
     speculative.h
+    speculative-solospec.cpp
+    speculative-solospec.h
     subproc.cpp
     subproc.h
     trie.cpp

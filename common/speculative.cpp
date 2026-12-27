@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-solospec.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -78,6 +79,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+    {"draft-solospec", COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC},
     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -1010,6 +1012,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
+    // when positive, use SWA Bounded Replay
+    // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
+    int32_t swa_bound = 0;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1076,6 +1082,16 @@ protected:
         auto * ctx_dft = this->params.ctx_dft;
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
+
+        const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+
+        {
+            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            if (is_swa_bounded) {
+                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+                swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+            }
+        }
 
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
@@ -1226,7 +1242,23 @@ public:
                 continue;
             }
 
-            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+            int32_t start_offset = 0;
+            if (swa_bound > 0) {
+                const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                start_offset = n_rows;
+                while (start_offset > 0 &&
+                        (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                    --start_offset;
+                }
+                if (start_offset > 0) {
+                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                    const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                    if (p_last >= 0 && p_first != p_last + 1) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+            }
+            for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 if (use_dev_features) {
@@ -1922,6 +1954,121 @@ public:
     }
 };
 
+// Clean C++ Blumer Suffix Automaton (O(n) build, O(1) amortized extend, O(k) query, 0 VRAM).
+// Adapted from Matthew-Matta/hybrid-suffix-speculative-decoding (MIT License).
+struct em_suffix_automaton {
+    struct state {
+        std::unordered_map<llama_token, int> next;
+        int         link     = -1;
+        int         len      = 0;
+        llama_token last_tok = LLAMA_TOKEN_NULL;
+    };
+
+    std::vector<state>       states;
+    std::vector<llama_token> history;
+    int                      last = 0;
+
+    em_suffix_automaton() { reset(); }
+
+    void reset() {
+        states.clear();
+        states.reserve(4096);
+        states.push_back(state{});
+        history.clear();
+        last = 0;
+    }
+
+    void extend_one(llama_token tok) {
+        const int cur = (int) states.size();
+        states.push_back(state{});
+        states[cur].len = states[last].len + 1;
+        int p = last;
+        while (p != -1 && states[p].next.find(tok) == states[p].next.end()) {
+            states[p].next[tok] = cur;
+            states[p].last_tok  = tok;
+            p = states[p].link;
+        }
+        if (p == -1) {
+            states[cur].link = 0;
+        } else {
+            const int q = states[p].next[tok];
+            if (states[p].len + 1 == states[q].len) {
+                states[cur].link = q;
+            } else {
+                const int clone = (int) states.size();
+                states.push_back(states[q]);
+                states[clone].len = states[p].len + 1;
+                while (p != -1) {
+                    auto it = states[p].next.find(tok);
+                    if (it == states[p].next.end() || it->second != q) break;
+                    it->second         = clone;
+                    states[p].last_tok = tok;
+                    p = states[p].link;
+                }
+                states[q].link   = clone;
+                states[cur].link = clone;
+            }
+        }
+        last = cur;
+        history.push_back(tok);
+    }
+
+    void sync_prefix(const llama_tokens & prompt) {
+        if (prompt.size() < history.size() ||
+            (!history.empty() && (prompt[0] != history[0] || prompt[history.size() - 1] != history.back()))) {
+            reset();
+        }
+        for (size_t i = history.size(); i < prompt.size(); ++i) {
+            extend_one(prompt[i]);
+        }
+    }
+
+    int query(const llama_tokens & prompt, llama_token id_last, int min_match, int max_draft, llama_tokens & out) const {
+        out.clear();
+        if (states.size() <= 1 || max_draft <= 0) return 0;
+
+        // Walk the suffix of [prompt..., id_last] (up to 64 tokens) through the automaton
+        const size_t n_p = prompt.size();
+        const size_t start = (n_p > 63) ? (n_p - 63) : 0;
+        int cur = 0;
+        int matched = 0;
+
+        auto step = [&](llama_token tok) {
+            while (cur != -1 && states[cur].next.find(tok) == states[cur].next.end()) {
+                cur = states[cur].link;
+                if (cur != -1) matched = states[cur].len;
+            }
+            if (cur == -1) {
+                cur = 0;
+                matched = 0;
+            } else {
+                cur = states[cur].next.at(tok);
+                matched++;
+            }
+        };
+
+        for (size_t i = start; i < n_p; ++i) {
+            step(prompt[i]);
+        }
+        step(id_last);
+
+        if (matched < min_match) {
+            return 0;
+        }
+
+        // Follow freshest continuation (last_tok) greedily for up to max_draft tokens
+        for (int k = 0; k < max_draft; ++k) {
+            const llama_token nt = states[cur].last_tok;
+            if (nt == LLAMA_TOKEN_NULL) break;
+            auto it = states[cur].next.find(nt);
+            if (it == states[cur].next.end()) break;
+            out.push_back(nt);
+            cur = it->second;
+        }
+        return matched;
+    }
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -1966,6 +2113,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+
+    // 0-VRAM C++ Dual-Suffix Automaton cascade (MIT, hybrid-suffix-speculative-decoding)
+    std::vector<em_suffix_automaton> dual_sa;
+    bool    dual_sa_enabled   = true;
+    int32_t dual_sa_min_match = 4;
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -2044,6 +2196,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
+
+        dual_sa.resize(n_seq);
+        if (const char * e = std::getenv("EMEANS_DUAL_SA"); e && e[0] == '0') {
+            dual_sa_enabled = false;
+        }
+        if (const char * e = std::getenv("EMEANS_DUAL_SA_MIN_MATCH"); e && e[0]) {
+            dual_sa_min_match = std::max(2, std::atoi(e));
+        }
 
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
@@ -2257,6 +2417,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (!dp.drafting) {
                 continue;
+            }
+
+            // 0-VRAM Dual-SA fast path: if the recent suffix matches prompt/history (>= dual_sa_min_match),
+            // emit up to min(7, n_max) draft tokens at ~0 ms draft cost and skip the GPU MTP pass.
+            if (dual_sa_enabled && dp.prompt != nullptr && dp.result != nullptr && !dp.prompt->empty()) {
+                dual_sa[seq_id].sync_prefix(*dp.prompt);
+                // Phase 2.3: E-Means & RDNA2 tiled MMVQ now keep HIP graphs active up to n_tokens <= 16 (max_draft <= 15)
+                const int sa_max = std::min(15, (int) this->n_max);
+                llama_tokens sa_draft;
+                const int mlen = dual_sa[seq_id].query(*dp.prompt, dp.id_last, dual_sa_min_match, sa_max, sa_draft);
+                if (mlen >= dual_sa_min_match && (int) sa_draft.size() >= 2) {
+                    *dp.result  = std::move(sa_draft);
+                    dp.result_q = nullptr;
+                    continue;
+                }
             }
 
             n_drafting++;
@@ -2519,6 +2694,109 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
     }
+};
+
+// Two-pass LoRA diffusion self-speculative drafter (NVlabs/SoloSpec compatible)
+struct common_speculative_impl_draft_solospec : public common_speculative_impl {
+    common_params_speculative_draft params;
+    llama_adapter_lora * lora = nullptr;
+    llama_token mask_id = LLAMA_TOKEN_NULL;
+    bool auto_probed = false;
+    bool auto_enabled = true;
+
+    common_speculative_impl_draft_solospec(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, n_seq, std::max(1, params.draft.n_max))
+        , params(params.draft)
+    {
+        auto * ctx_tgt = this->params.ctx_tgt;
+        GGML_ASSERT(ctx_tgt && "draft-solospec requires ctx_tgt to be set");
+        llama_model * model_tgt = const_cast<llama_model *>(llama_get_model(ctx_tgt));
+        const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
+
+        if (!this->params.solospec_lora_path.empty()) {
+            lora = llama_adapter_lora_init(model_tgt, this->params.solospec_lora_path.c_str());
+            if (!lora) {
+                LOG_ERR("%s: failed to load SoloSpec LoRA adapter '%s'\n",
+                        __func__, this->params.solospec_lora_path.c_str());
+            } else {
+                LOG_INF("%s: loaded SoloSpec LoRA '%s' (scale=%.2f)\n",
+                        __func__, this->params.solospec_lora_path.c_str(), this->params.solospec_lora_scale);
+            }
+        }
+
+        mask_id = this->params.solospec_mask_id;
+        if (mask_id == LLAMA_TOKEN_NULL) {
+            mask_id = llama_vocab_fim_pad(vocab);
+        }
+        if (mask_id == LLAMA_TOKEN_NULL) {
+            mask_id = llama_vocab_pad(vocab);
+        }
+        if (mask_id == LLAMA_TOKEN_NULL) {
+            mask_id = llama_vocab_eos(vocab);
+        }
+        if (this->params.solospec_force) {
+            auto_probed  = true;
+            auto_enabled = true;
+        }
+        LOG_INF("%s: adding speculative implementation 'draft-solospec' (n_max=%d, mask_id=%d, mode=%s, max_ratio=%.2f)\n",
+                __func__, this->n_max, (int) mask_id,
+                this->params.solospec_force ? "forced" : "auto", this->params.solospec_max_ratio);
+    }
+
+    ~common_speculative_impl_draft_solospec() override {
+        if (lora) {
+            llama_adapter_lora_free(lora);
+            lora = nullptr;
+        }
+    }
+
+    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {}
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(std::vector<common_speculative_draft_params> & dparams) override {
+        auto * ctx_tgt = params.ctx_tgt;
+        if (!ctx_tgt || !auto_enabled) {
+            return;
+        }
+        const llama_seq_id max_seq = (llama_seq_id) llama_n_seq_max(ctx_tgt);
+        if (max_seq < 2) {
+            return; // need at least 1 scratch sequence for isolated Pass 1 draft
+        }
+        const llama_seq_id scratch_seq = max_seq - 1;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || !dp.result || seq_id == scratch_seq) {
+                continue;
+            }
+            int32_t n_draft = (dp.n_max >= 0) ? std::min(n_max, dp.n_max) : n_max;
+            if (n_draft < 1) {
+                continue;
+            }
+            if (!auto_probed) {
+                const solospec_auto_decision d = solospec_auto_probe(
+                        ctx_tgt, lora, seq_id, scratch_seq, dp.pos0, dp.id_last,
+                        std::min(n_draft + 1, 16), (double) params.solospec_max_ratio);
+                auto_probed  = true;
+                auto_enabled = d.enabled;
+                LOG_INF("%s: [solospec-auto] %s\n", __func__, d.reason.c_str());
+                if (!auto_enabled) {
+                    return;
+                }
+            }
+            std::vector<llama_token> proposal;
+            if (solospec_draft_block(
+                    ctx_tgt, lora, params.solospec_lora_scale, seq_id, scratch_seq,
+                    dp.pos0, dp.id_last, mask_id, n_draft + 1, proposal)) {
+                *dp.result = std::move(proposal);
+                dp.drafting = false;
+            }
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {}
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
@@ -3009,6 +3287,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC: return "draft-solospec";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
@@ -3100,6 +3379,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -3405,7 +3685,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3422,6 +3702,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, params.draft.ctx_tgt != nullptr);
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3440,6 +3721,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_solospec>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:

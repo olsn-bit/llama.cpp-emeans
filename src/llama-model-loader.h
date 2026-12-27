@@ -83,6 +83,10 @@ struct llama_model_loader {
     bool no_alloc;
     bool load_mtp;
 
+    // per-loader E-Means GPU-LRU auto budget state (must not be process-static across multi-model loads)
+    bool   emeans_cache_ratio_resolved = false;
+    double emeans_cache_ratio          = 0.0;
+
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
     struct lazy_read {
