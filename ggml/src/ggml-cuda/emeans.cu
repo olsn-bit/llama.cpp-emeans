@@ -9,9 +9,11 @@
 #if defined(GGML_USE_HIP) || defined(__CUDACC__) || defined(GGML_USE_CUDA)
 
 static inline int em_gemm_2d_min_tok() {
-    const char * e = getenv("EMEANS_GEMM_2D_MIN_TOK");
-    if (!e || !e[0]) return 128;
-    return atoi(e);
+    static const int val = []() {
+        const char * e = getenv("EMEANS_GEMM_2D_MIN_TOK");
+        return (!e || !e[0]) ? 128 : atoi(e);
+    }();
+    return val;
 }
 
 // ============================================================================
@@ -731,7 +733,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
         }
 
         // --- Single-tensor cached fallback for non-triple tensors (n_tokens 2..16) ---
-        if (n_tokens >= 2 && n_experts <= 256) {
+        if (n_tokens >= 2 && n_experts <= 512) {
             const int32_t * ids_ptr = (const int32_t *)ids->data;
             int64_t eff_nb1 = ids_nb1;
             ggml_cuda_pool_alloc<int32_t> d_remapped;
@@ -852,7 +854,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
         });
         return true;
     }
-    if (n_tokens < 4 || n_experts > 256) {
+    if (n_tokens < 4 || n_experts > 512) {
         const int32_t * rmp = has_remap ? em->ptr<int32_t>("remap") : nullptr;
         em_dispatch_moe_fmt(em->fmt, [&](auto ft) {
             em_gemv_moe_kernel<ft.value><<<dim3(gx_full, n_used, n_tokens), 256, 0, stream>>>(

@@ -24,7 +24,6 @@ struct llama_emeans_api {
     static llama_emeans_api & get() {
         static llama_emeans_api api;
         if (!api.resolved) {
-            api.resolved = true;
             HMODULE mod = GetModuleHandleA("ggml-hip.dll");
             if (!mod) mod = GetModuleHandleA("ggml-cuda.dll");
             if (!mod) mod = GetModuleHandleA(nullptr);
@@ -32,6 +31,7 @@ struct llama_emeans_api {
                 api.register_native      = reinterpret_cast<register_native_fn>(GetProcAddress(mod, "ggml_cuda_emeans_register_native"));
                 api.get_emeans_host_buft = reinterpret_cast<get_emeans_host_buft_fn>(GetProcAddress(mod, "ggml_backend_cuda_emeans_host_buffer_type"));
             }
+            api.resolved = (api.register_native != nullptr);
         }
         return api;
     }
@@ -52,12 +52,12 @@ struct llama_emeans_api {
     static llama_emeans_api & get() {
         static llama_emeans_api api;
         if (!api.resolved) {
-            api.resolved = true;
             void * mod = dlopen("libggml-cuda.so", RTLD_LAZY | RTLD_NOLOAD);
             if (!mod) mod = dlopen("libggml-hip.so", RTLD_LAZY | RTLD_NOLOAD);
             void * handle = mod ? mod : RTLD_DEFAULT;
             api.register_native      = reinterpret_cast<register_native_fn>(dlsym(handle, "ggml_cuda_emeans_register_native"));
             api.get_emeans_host_buft = reinterpret_cast<get_emeans_host_buft_fn>(dlsym(handle, "ggml_backend_cuda_emeans_host_buffer_type"));
+            api.resolved = (api.register_native != nullptr);
         }
         return api;
     }

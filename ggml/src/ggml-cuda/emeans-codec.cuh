@@ -268,7 +268,6 @@ struct EmCodec {
             const uint4 qa = q4[idx_c << 1], qb = q4[(idx_c << 1) + 1];
             qw[0]=qa.x; qw[1]=qa.y; qw[2]=qa.z; qw[3]=qa.w;
             qw[4]=qb.x; qw[5]=qb.y; qw[6]=qb.z; qw[7]=qb.w;
-            sc_row *= (1.0f / 127.0f);
         } else if constexpr (Fmt == EM_FMT_EM2D_K32_G128) {
             lo_u2   = reinterpret_cast<const uint2 *>(pk.p[0])[idx_c];
             hi_u2.x = (uint32_t)reinterpret_cast<const uint16_t *>(pk.p[1])[idx_c];
@@ -317,11 +316,12 @@ struct EmCodec {
                 wh2[p] = em_pack_h16((i0 & 32u) ? b0 : a0, (i1 & 32u) ? b1 : a1);
             }
         } else if constexpr (Fmt == EM_FMT_EM1D_Q8_G128) {
+            constexpr float inv127 = 1.0f / 127.0f;
             const uint32_t wa = qw[w*2], wb = qw[w*2+1];
-            wh2[0] = em_f2_to_h2_u32((float)em_i8_at(wa, 0), (float)em_i8_at(wa, 1));
-            wh2[1] = em_f2_to_h2_u32((float)em_i8_at(wa, 2), (float)em_i8_at(wa, 3));
-            wh2[2] = em_f2_to_h2_u32((float)em_i8_at(wb, 0), (float)em_i8_at(wb, 1));
-            wh2[3] = em_f2_to_h2_u32((float)em_i8_at(wb, 2), (float)em_i8_at(wb, 3));
+            wh2[0] = em_f2_to_h2_u32((float)em_i8_at(wa, 0) * inv127, (float)em_i8_at(wa, 1) * inv127);
+            wh2[1] = em_f2_to_h2_u32((float)em_i8_at(wa, 2) * inv127, (float)em_i8_at(wa, 3) * inv127);
+            wh2[2] = em_f2_to_h2_u32((float)em_i8_at(wb, 0) * inv127, (float)em_i8_at(wb, 1) * inv127);
+            wh2[3] = em_f2_to_h2_u32((float)em_i8_at(wb, 2) * inv127, (float)em_i8_at(wb, 3) * inv127);
         } else if constexpr (Fmt == EM_FMT_EM2D_K32_G128) {
             const uint32_t lw = (w < 2) ? lo_u2.x : lo_u2.y;
             const int lsb = (w & 1) * 16, hsb = w * 4;
@@ -565,9 +565,10 @@ __global__ void em_moe_build_tiles_kernel(
 {
     constexpr int SHIFT = (BT == 16) ? 5 : 4;
     constexpr int DIV_S = (BT == 16) ? 4 : 3;
-    __shared__ int s_cnt[256], s_off[256], s_toff[256];
+    __shared__ int s_cnt[512], s_off[512], s_toff[512];
     const int tid = threadIdx.x, P = n_tok * n_used;
-    s_cnt[tid] = 0; __syncthreads();
+    for (int e = tid; e < n_exp; e += 256) s_cnt[e] = 0;
+    __syncthreads();
     for (int p = tid; p < P; p += 256) {
         const int tok = p / n_used, slot = p - tok * n_used;
         int e = ids[(size_t)tok * ids_nb1 + slot];
@@ -591,11 +592,11 @@ __global__ void em_moe_build_tiles_kernel(
         sorted_pairs[atomicAdd(&s_cnt[e], 1)] = ((uint32_t)tok << 8) | (uint32_t)slot;
     }
     __syncthreads();
-    if (tid < n_exp) {
-        const int st = s_off[tid], cnt = s_cnt[tid] - st, tb = s_toff[tid];
+    for (int e = tid; e < n_exp; e += 256) {
+        const int st = s_off[e], cnt = s_cnt[e] - st, tb = s_toff[e];
         for (int j = 0; j < cnt; j += BT) {
             const int c = (cnt - j < BT) ? (cnt - j) : BT;
-            tiles[tb + (j >> DIV_S)] = make_uint2(((uint32_t)tid << SHIFT) | (uint32_t)c, (uint32_t)(st + j));
+            tiles[tb + (j >> DIV_S)] = make_uint2(((uint32_t)e << SHIFT) | (uint32_t)c, (uint32_t)(st + j));
         }
     }
 }

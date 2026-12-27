@@ -188,7 +188,8 @@ static __device__ __forceinline__ void em_decode_g16(
         for (int p = 0; p < 8; ++p) {
             const uint32_t w = words[p >> 1];
             const int b0 = (p & 1) * 2;
-            wh2[p] = em_f2_to_h2_u32((float)em_i8_at(w, b0), (float)em_i8_at(w, b0 + 1));
+            constexpr float inv127 = 1.0f / 127.0f;
+            wh2[p] = em_f2_to_h2_u32((float)em_i8_at(w, b0) * inv127, (float)em_i8_at(w, b0 + 1) * inv127);
         }
     } else if constexpr (Fmt == EM_FMT_EM2D_K32_G128) {
         const uint32_t lo = reinterpret_cast<const uint32_t *>(pk.p[0])[g16];
@@ -297,7 +298,6 @@ void em_gemm_2d_moe_kernel(
                     const int g = (sc_s == (K >> 6)) ? k_blk : (k_blk >> 1);
                     const __half * scales = reinterpret_cast<const __half *>(w_pack.p[2]);
                     sc = __half2float(scales[((size_t)e * N + row) * sc_s + g]);
-                    if constexpr (Fmt == EM_FMT_EM1D_Q8_G128) sc *= (1.0f / 127.0f);
                 }
                 s_sc[load_m] = sc;
             }
