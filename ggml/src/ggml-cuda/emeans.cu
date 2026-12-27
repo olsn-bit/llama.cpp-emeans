@@ -161,7 +161,7 @@ bool ggml_cuda_emeans_register_native(
         if (!e || !e[0] || strcmp(e, "auto") == 0 || strcmp(e, "AUTO") == 0) return 0.0;
         double v = atof(e);
         if (v <= 0.0 || v >= 1.0) return 0.0;
-        return std::max(0.10, std::min(0.95, v));
+        return std::max(0.05, std::min(0.95, v));
     }();
 
     if (cache_ratio > 0.0 && ne2 >= 16 && ne2 <= 512) {
@@ -211,6 +211,7 @@ bool ggml_cuda_emeans_register_native(
                 if (e == hipSuccess) e = hipMalloc((void **)&c->d_miss_slot,   (size_t)miss_cap * 4);
                 if (e == hipSuccess) e = hipMalloc((void **)&c->d_n_misses,    4);
                 if (e == hipSuccess) e = hipMalloc((void **)&c->d_stats,       16);
+                if (e == hipSuccess && !zc_host && remap_ptr) e = hipMalloc((void **)&c->d_remap_buf, (size_t)n_orig_experts * 4);
 
                 if (e == hipSuccess) {
                     static std::once_flag prof_once;
@@ -318,7 +319,14 @@ bool ggml_cuda_emeans_register_native(
                                             (size_t)c->exp_bytes[p], hipMemcpyHostToDevice);
                         }
                     }
-                    c->d_remap = zc_host ? reinterpret_cast<const int32_t *>(d_mr) : reinterpret_cast<const int32_t *>(remap_ptr);
+                    if (zc_host) {
+                        c->d_remap = reinterpret_cast<const int32_t *>(d_mr);
+                    } else if (remap_ptr && c->d_remap_buf) {
+                        (void)hipMemcpy(c->d_remap_buf, remap_ptr, (size_t)n_orig_experts * 4, hipMemcpyHostToDevice);
+                        c->d_remap = c->d_remap_buf;
+                    } else {
+                        c->d_remap = nullptr;
+                    }
                     c->h_remap = reinterpret_cast<const int32_t *>(remap_ptr);
 
                     // Initialize slot tables: VRAM slots >= 0; all remaining experts are GPU Direct-Cold (-1)
@@ -356,7 +364,7 @@ bool ggml_cuda_emeans_register_native(
     st.native_tensors[data_ptr] = std::move(em);
     st.native_ptr_map[data_ptr] = raw;
 
-    // Link sibling up/gate/down MoE tensors for the shared SMART triple decode path
+    // Link sibling up/gate/down MoE tensors for SMART triple (3-matrix) or SMART pair (2-matrix up+down) decode
     if (raw->blk_id >= 0 && raw->role >= 1 && raw->role <= 3) {
         auto & tr = st.layer_triples[raw->blk_id];
         if (raw->role == 1) tr.up   = raw;
@@ -368,6 +376,14 @@ bool ggml_cuda_emeans_register_native(
                           (cu.cache_slots == cg.cache_slots && cu.cache_slots == cd.cache_slots) &&
                           (cu.n_pinned == cg.n_pinned && cu.n_pinned == cd.n_pinned) &&
                           (cu.n_orig_experts == cg.n_orig_experts && cu.n_orig_experts == cd.n_orig_experts);
+        } else if (tr.up && !tr.gate && tr.down && tr.up->cache && tr.down->cache) {
+            const auto & cu = *tr.up->cache, & cd = *tr.down->cache;
+            tr.smart_ok = (cu.n_experts == cd.n_experts) &&
+                          (cu.cache_slots == cd.cache_slots) &&
+                          (cu.n_pinned == cd.n_pinned) &&
+                          (cu.n_orig_experts == cd.n_orig_experts);
+        } else {
+            tr.smart_ok = false;
         }
     }
     return true;
@@ -409,7 +425,13 @@ bool ggml_cuda_emeans_try_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
     hipStream_t stream = ctx.stream();
 
     ggml_cuda_pool_alloc<__half> x_f16(ctx.pool(), (size_t)B * K);
-    em_f32_to_f16_rows_kernel<<<dim3((K + 255) / 256, B), 256, 0, stream>>>((const float *)src1->data, x_f16.get(), K, B, x_nb1);
+    if (em->hadamard && (K % 128 == 0)) {
+        em_f32_wht128_to_f16_moe_kernel<<<dim3(K / 128, 1, B), 128, 0, stream>>>(
+            (const float *)src1->data, x_f16.get(), K, 1, B, x_nb1, x_nb1);
+    } else {
+        em_f32_to_f16_rows_kernel<<<dim3((K + 255) / 256, B), 256, 0, stream>>>(
+            (const float *)src1->data, x_f16.get(), K, B, x_nb1);
+    }
 
     const EmPlanePack pk = em->pack();
     const uint32_t * x_h2 = reinterpret_cast<const uint32_t *>(x_f16.get());
@@ -629,7 +651,10 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
         // --- SMART Prefill (n_tokens > 16): Direct-Cold PCIe, never pollutes decode LRU ---
         if (n_tokens > 16) {
             if (tr) tr->smart_active = false;
-            launch_gpu_hybrid(c.d_exp_to_slot, h_pk);
+            const int32_t * prefill_e2s = (tr && tr->canon_t && tr->canon_t->cache)
+                ? tr->canon_t->cache->d_exp_to_slot
+                : c.d_exp_to_slot;
+            launch_gpu_hybrid(prefill_e2s, h_pk);
             if (do_prof) {
                 (void)hipEventRecord(pp.ev[2], stream); (void)hipEventSynchronize(pp.ev[2]);
                 float xc = 0, kr = 0;
@@ -639,15 +664,20 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
             return true;
         }
 
-        // --- SMART Triple Decode (n_tokens <= 16, ONE batched cold-fill + shared resolve) ---
+        // --- SMART Triple/Pair Decode (n_tokens <= 16, ONE batched cold-fill + shared resolve) ---
         const int P = n_tokens * n_used;
         if (tr && P <= 256 && n_experts <= 512 && em->role >= 1 && em->role <= 3) {
             auto launch_fill_triple = [&](const EmExpertCache & ref_c) {
-                if (!tr->up || !tr->gate || !tr->down) return;
-                if (!tr->up->cache || !tr->gate->cache || !tr->down->cache) return;
-                em_lru_fill_misses_triple_kernel<<<dim3(EM_FILL_BLOCKS, 1), 256, 0, stream>>>(
-                    ref_c.d_miss_exp, ref_c.d_miss_slot, ref_c.d_n_misses,
-                    em_fill_target(*tr->up->cache), em_fill_target(*tr->gate->cache), em_fill_target(*tr->down->cache));
+                if (!tr->up || !tr->down || !tr->up->cache || !tr->down->cache) return;
+                if (tr->gate && tr->gate->cache) {
+                    em_lru_fill_misses_triple_kernel<<<dim3(EM_FILL_BLOCKS, 1), 256, 0, stream>>>(
+                        ref_c.d_miss_exp, ref_c.d_miss_slot, ref_c.d_n_misses,
+                        em_fill_target(*tr->up->cache), em_fill_target(*tr->gate->cache), em_fill_target(*tr->down->cache));
+                } else {
+                    em_lru_fill_misses_pair_kernel<<<dim3(EM_FILL_BLOCKS, 1), 256, 0, stream>>>(
+                        ref_c.d_miss_exp, ref_c.d_miss_slot, ref_c.d_n_misses,
+                        em_fill_target(*tr->up->cache), em_fill_target(*tr->down->cache));
+                }
             };
             auto launch_compute = [&](const EmExpertCache & ref_c) {
                 if (n_tokens == 1) {
@@ -912,6 +942,7 @@ bool ggml_cuda_emeans_try_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor 
     GGML_ASSERT(src1->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
 
     const int K = (int)src0->ne[0], n_tok = (int)ggml_nelements(src1);
+    if (n_tok <= 0) return true;
     const int64_t dst_nb1 = dst->nb[1] / 4;
     const EmPlanePack pk = em->pack();
     hipStream_t stream = ctx.stream();

@@ -1511,12 +1511,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     auto is_moe_cacheable = [](const ggml_tensor * wt) -> bool {
                         return wt && wt->ne[2] >= 16 && ggml_is_emeans_type(wt->type);
                     };
+                    const bool input_is_host = buft_list_input != nullptr && !buft_list_input->empty() &&
+                                               ggml_backend_buft_is_host(buft_list_input->front().second);
+                    const bool has_separate_output = (weights_map.find("output.weight") != weights_map.end());
                     const bool dense_q8 = emeans_dense_q8_enabled();
                     size_t total_model_bytes = 0, moe_bytes = 0;
                     for (const auto & kv : weights_map) {
                         // Exclude CPU-only per-layer token embeddings (PLE) from GPU VRAM budget
                         if (kv.first == "per_layer_token_embd.weight") continue;
                         const ggml_tensor * wt = kv.second.tensor;
+                        // Exclude host-resident token_embd.weight when output.weight is separate (tied models keep it on GPU)
+                        if (kv.first == "token_embd.weight" && input_is_host && has_separate_output && !ggml_is_emeans_type(wt->type)) continue;
                         size_t nb = ggml_nbytes(wt);
                         if (dense_q8 && emeans_is_bf16_dense_q8_candidate(wt, kv.first.c_str())) {
                             nb = ggml_row_size(GGML_TYPE_Q8_0, wt->ne[0]) * (size_t) wt->ne[1];
@@ -1555,7 +1560,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     } else {
                         const double avail_moe = (double)free_mem - (double)reserve - (double)dense_bytes;
                         double r = (moe_bytes > 0) ? (avail_moe / (double)moe_bytes) : 0.25;
-                        if (r < 0.20) r = 0.20;
+                        if (r < 0.05) r = 0.05;
                         if (r > 0.90) r = 0.90;
                         emeans_cache_ratio = r;
                         char buf[32];
@@ -1572,7 +1577,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 } else {
                     double v = atof(env);
                     if (v > 0.0 && v < 1.0) {
-                        if (v < 0.10) v = 0.10;
+                        if (v < 0.05) v = 0.05;
                         if (v > 0.95) v = 0.95;
                         emeans_cache_ratio = v;
                     }

@@ -58,8 +58,8 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     }
     for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {
         hparams.is_recr_impl[i] = hparams.n_head_kv(i) == 0;
-        if (i >= hparams.n_layer() && (hparams.is_recr(i) || !hparams.n_ff_exp(i) || hparams.n_ff(i))) {
-            throw std::runtime_error("expected a NemoChonk MTP attention and MoE layer");
+        if (i >= hparams.n_layer() && (hparams.is_recr(i) || (!hparams.n_ff_exp(i) && !hparams.n_ff(i)) || (hparams.n_ff_exp(i) && hparams.n_ff(i)))) {
+            throw std::runtime_error("expected a NemoChonk MTP attention layer with either MoE or dense FFN");
         }
         if (!hparams.is_recr(i) && (hparams.n_head_kv(i) != 1 || hparams.n_head(i) != hparams.n_head())) {
             throw std::runtime_error(format("invalid NemoChonk attention head counts in layer %u", i));
@@ -86,9 +86,10 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
 
-    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
     const auto nf = nextn_flags(ml);
+    const int head_flags = nf.trunk ? TENSOR_NOT_REQUIRED : 0;
+    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, head_flags);
+    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, head_flags);
     if (nf.trunk && !ml.load_mtp) {
         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
     }
@@ -192,12 +193,17 @@ std::unique_ptr<llm_graph_context> llama_model_nemochonk::build_arch_graph(const
 llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const bool draft = params.gtype == LLM_GRAPH_TYPE_DECODER_MTP;
+    const auto * model_other = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+    auto * output_w = model.output ? model.output : (draft && model_other ? model_other->output : nullptr);
+    auto * embd_w   = model.tok_embd ? model.tok_embd : (draft && model_other ? model_other->tok_embd : nullptr);
     const bool draft_ok = hparams.n_layer_nextn &&
+        embd_w && output_w &&
         model.layers[n_layer].nextn.eh_proj &&
         model.layers[n_layer].nextn.enorm &&
         model.layers[n_layer].nextn.hnorm &&
         model.layers[n_layer].nextn.shared_head_norm &&
-        model.layers[n_layer].ffn_norm;
+        model.layers[n_layer].ffn_norm &&
+        (model.layers[n_layer].ffn_up_exps || (model.layers[n_layer].ffn_up && model.layers[n_layer].ffn_down));
     if (draft ? !draft_ok : !model.output_norm) {
         throw std::runtime_error("missing NemoChonk weights for the requested context");
     }
@@ -213,7 +219,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x);
+    res->t_logits = build_lora_mm(output_w, x);
     cb(res->t_logits, "result_output", -1);
 }
 
@@ -275,7 +281,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     ggml_set_input(input->tokens);
     ggml_set_input(input->embd);
     input->h = build_inp_embd_state(input.get(), n_embd);
-    auto * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
+    const auto * model_other = cparams.ctx_other ? llama_get_model(cparams.ctx_other) : nullptr;
+    auto * tok_embd = model.tok_embd ? model.tok_embd : (model_other ? model_other->tok_embd : nullptr);
+    GGML_ASSERT(tok_embd != nullptr && "NemoChonk MTP draft requires token embeddings (own or from target via ctx_other)");
+    auto * e = ubatch.token ? ggml_get_rows(ctx0, tok_embd, input->tokens) : input->embd;
     auto * h = input->h;
     res->add_input(std::move(input));
 
@@ -285,8 +294,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
     auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
-    auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
-    cur = ggml_add(ctx0, residual, build_moe(cur, routed, il));
+    if (l.ffn_up_exps) {
+        auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
+        cur = ggml_add(ctx0, residual, build_moe(cur, routed, il));
+    } else {
+        cur = ggml_add(ctx0, residual, build_ffn(cur,
+                l.ffn_up,   nullptr,
+                nullptr,    nullptr,
+                l.ffn_down, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il));
+    }
     return build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, il);
 }
 

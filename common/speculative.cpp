@@ -2169,7 +2169,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        char dft_arch[64] = {};
+        const bool is_gemma4_assistant =
+            llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", dft_arch, sizeof(dft_arch)) >= 0 &&
+            std::strcmp(dft_arch, "gemma4-assistant") == 0;
+        is_mem_shared = is_gemma4_assistant && llama_get_ctx_other(ctx_dft) == ctx_tgt;
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);

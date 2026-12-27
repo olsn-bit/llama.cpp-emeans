@@ -113,6 +113,11 @@ if (GGML_HIP_EXPORT_METRICS)
     set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
 endif()
 
+option(GGML_HIP_OFFLOAD_COMPRESS "hip: compress device offload bundles (--offload-compress)" OFF)
+if (GGML_HIP_OFFLOAD_COMPRESS)
+    target_compile_options(ggml-hip PRIVATE --offload-compress)
+endif()
+
 if (NOT GGML_CUDA_FA)
     add_compile_definitions(GGML_CUDA_NO_FA)
 endif()

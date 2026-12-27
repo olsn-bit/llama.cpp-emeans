@@ -20,6 +20,7 @@ struct EmExpertCache {
     uint64_t        d_plane_off[4]  = {};
     uint64_t        exp_bytes[4]    = {}; // 0 for unused canonical plane
     const int32_t * d_remap         = nullptr;
+    int32_t       * d_remap_buf     = nullptr; // owned device copy when !zc_host && remap_ptr != nullptr
     const int32_t * h_remap         = nullptr;
 
     // GPU-resident state (zero CPU sync for SMART LRU/Direct-Cold modes)
@@ -45,6 +46,7 @@ struct EmExpertCache {
         if (d_miss_slot)   (void)hipFree(d_miss_slot);
         if (d_n_misses)    (void)hipFree(d_n_misses);
         if (d_stats)       (void)hipFree(d_stats);
+        if (d_remap_buf)   (void)hipFree(d_remap_buf);
     }
 
     EmPlanePack d_pack() const {
@@ -388,6 +390,27 @@ __global__ void em_lru_fill_misses_triple_kernel(
         const int p = u & 3;
         const int mr = u >> 2, m = mr / 3, r = mr - m * 3;
         const EmFillTarget & t = (r == 0) ? t0 : (r == 1) ? t1 : t2;
+        const uint64_t eb = t.eb[p];
+        const uint8_t * src = t.h_src[p];
+        if (!eb || !src || !t.d_cache) continue;
+        em_fill_copy_plane(src + (uint64_t)miss_exp[m] * eb,
+                           t.d_cache + t.d_off[p] + (uint64_t)miss_slot[m] * eb, eb, tid, bd);
+    }
+}
+
+static __global__ void em_lru_fill_misses_pair_kernel(
+    const int32_t * __restrict__ miss_exp, const int32_t * __restrict__ miss_slot,
+    const int32_t * __restrict__ n_misses_ptr,
+    const EmFillTarget t0, const EmFillTarget t1)
+{
+    const int nm = (n_misses_ptr != nullptr) ? n_misses_ptr[0] : 0;
+    if (nm <= 0) return; // 0-miss replay: every block exits immediately
+    const int units = nm * 2 * 4; // (miss x role x plane) for 2-matrix MoE (up + down)
+    const uint64_t bd = blockDim.x, tid = threadIdx.x;
+    for (int u = blockIdx.x; u < units; u += gridDim.x) {
+        const int p = u & 3;
+        const int mr = u >> 2, m = mr >> 1, r = mr & 1;
+        const EmFillTarget & t = (r == 0) ? t0 : t1;
         const uint64_t eb = t.eb[p];
         const uint8_t * src = t.h_src[p];
         if (!eb || !src || !t.d_cache) continue;

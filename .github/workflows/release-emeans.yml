@@ -49,8 +49,14 @@ jobs:
 
       - name: Pack Windows CPU binaries
         run: |
+          $ErrorActionPreference = "Stop"
           Copy-Item LICENSE .\build\bin\Release\ -Force
-          7z a -snl llama-bin-win-cpu-x64.zip .\build\bin\Release\*
+          # Trim unused non-core CLI tools (keep all ggml-cpu-*.dll fallback variants)
+          foreach ($f in @('llama-tts.exe','llama-llava-cli.exe','llama-minicpmv-cli.exe','llama-qwen2vl-cli.exe','llama-gemma3-cli.exe','llama-mtmd-debug.exe','llama-results.exe')) {
+            Remove-Item -Path (Join-Path '.\build\bin\Release' $f) -Force -ErrorAction SilentlyContinue
+          }
+          7z a -mx=9 -snl llama-bin-win-cpu-x64.zip .\build\bin\Release\*
+          if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -60,16 +66,16 @@ jobs:
           archive: false
 
   windows-cuda:
-    name: windows-cuda (12.4, x64)
+    name: windows-cuda (12.8, x64)
     runs-on: windows-2022
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Install CUDA Toolkit 12.4
+      - name: Install CUDA Toolkit 12.8
         uses: ./.github/actions/windows-setup-cuda
         with:
-          cuda_version: '12.4'
+          cuda_version: '12.8'
           cuda_arch: x64
 
       - name: Install Ninja
@@ -84,6 +90,7 @@ jobs:
             -DGGML_NATIVE=OFF ^
             -DGGML_CPU=OFF ^
             -DGGML_CUDA=ON ^
+            -DGGML_CUDA_COMPRESSION_MODE=size ^
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
             -DLLAMA_BUILD_TESTS=OFF ^
             -DLLAMA_BUILD_BORINGSSL=ON
@@ -92,31 +99,39 @@ jobs:
 
       - name: Bundle CUDA runtime DLLs and pack
         run: |
+          $ErrorActionPreference = "Stop"
           $dst = '.\build\bin\Release'
           foreach ($src in @("$env:CUDA_PATH\bin", "$env:CUDA_PATH\lib", "$env:CUDA_PATH\bin\x64")) {
             if (Test-Path $src) {
-              Get-ChildItem -Path $src -Include cudart64_*.dll, cublas64_*.dll, cublasLt64_*.dll -File -ErrorAction SilentlyContinue |
+              Get-ChildItem -Path "$src\*" -Include cudart64_*.dll, cublas64_*.dll, cublasLt64_*.dll -File -ErrorAction SilentlyContinue |
                 Copy-Item -Destination $dst -Force
             }
           }
-          7z a -snl llama-bin-win-cuda-12.4-x64.zip `
+          foreach ($req in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {
+            $p = Join-Path $dst $req
+            if (-not (Test-Path $p)) { throw "Missing required CUDA runtime DLL: $p" }
+          }
+          $staged = Get-ChildItem -Path "$dst\*" -Include ggml-cuda.dll, cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll -File
+          Write-Host "Staged CUDA DLLs: $(($staged | ForEach-Object { '{0} ({1:N1} MB)' -f $_.Name, ($_.Length / 1MB) }) -join ', ')"
+          7z a -mx=9 -snl llama-bin-win-cuda-12.8-x64.zip `
             .\build\bin\Release\ggml-cuda.dll `
-            .\build\bin\Release\cudart64_*.dll `
-            .\build\bin\Release\cublas64_*.dll `
-            .\build\bin\Release\cublasLt64_*.dll
+            .\build\bin\Release\cudart64_12.dll `
+            .\build\bin\Release\cublas64_12.dll `
+            .\build\bin\Release\cublasLt64_12.dll
+          if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: llama-bin-win-cuda-12.4-x64.zip
-          path: llama-bin-win-cuda-12.4-x64.zip
+          name: llama-bin-win-cuda-12.8-x64.zip
+          path: llama-bin-win-cuda-12.8-x64.zip
           archive: false
 
   windows-rocm:
     name: windows-rocm (x64)
     runs-on: windows-2022
     env:
-      ROCM_VERSION: '10.0.0'
+      ROCM_VERSION: '10.2.0'
       GPU_TARGETS: 'gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
     steps:
       - name: Checkout
@@ -156,6 +171,7 @@ jobs:
             -DGGML_NATIVE=OFF `
             -DGGML_CPU=OFF `
             -DGGML_HIP=ON `
+            -DGGML_HIP_OFFLOAD_COMPRESS=ON `
             -DLLAMA_BUILD_TESTS=OFF `
             -DCMAKE_C_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
             -DCMAKE_CXX_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang++.exe" `
@@ -223,22 +239,28 @@ jobs:
             Copy-Item -Path $kv.Value -Destination $stageBin -Force
           }
 
-          # Install per-arch device wheels (ROCm 10.0.0 modular wheels put rocblas/library & .kpack here)
+          # Install per-arch device wheels (ROCm 10.2.0 modular wheels put rocblas/library & .kpack here)
           $devPkgs = ($env:GPU_TARGETS -split ';') | Where-Object { $_ } | ForEach-Object { "rocm-sdk-device-$($_)==$($env:ROCM_VERSION)" }
           & C:\TheRock\build\.venv\Scripts\python.exe -m pip install --no-deps --index-url https://stable.repo.amd.com/rocm/whl-next/ @devPkgs
           if ($LASTEXITCODE -ne 0) { throw "pip install rocm-sdk-device wheels failed with exit code $LASTEXITCODE" }
 
-          # Copy rocblas/library and blas_lib_*.kpack for targeted RDNA archs (works across ROCm 7.x and 10.x layouts)
+          # Copy rocblas/library and blas_lib_*.kpack for targeted AMD archs, pruning dead Tensile types (I8I/4xi8I/CC/ZZ/DD)
           $targetRegex = ($env:GPU_TARGETS -split ';') -join '|'
+          $deadTensileRegex = 'TensileLibrary_.*Type_(I8I|4xi8I|CC|ZZ|DD)_'
           $libRoot = Join-Path $rocmSite "_rocm_sdk_libraries"
           $searchRoot = if (Test-Path $libRoot) { $libRoot } else { $rocmSite }
           $rbDirs = Get-ChildItem -Path $searchRoot -Directory -Recurse -Filter "rocblas" -ErrorAction SilentlyContinue |
             ForEach-Object { Join-Path $_.FullName "library" } | Where-Object { Test-Path $_ } | Select-Object -Unique
+          $rbPruned = 0
           foreach ($rbSrc in $rbDirs) {
             Get-ChildItem -Path $rbSrc -File -Recurse -ErrorAction SilentlyContinue | Where-Object {
               ($_.Name -match $targetRegex) -or ($_.Name -match 'generic') -or ($_.Name -notmatch 'gfx\d+')
             } | ForEach-Object {
-              Copy-Item -Path $_.FullName -Destination $stageRbLib -Force
+              if ($_.Name -match $deadTensileRegex) {
+                $rbPruned++
+              } else {
+                Copy-Item -Path $_.FullName -Destination $stageRbLib -Force
+              }
             }
           }
           $rbStaged = (Get-ChildItem -Path $stageRbLib -File -ErrorAction SilentlyContinue).Count
@@ -250,7 +272,7 @@ jobs:
             Copy-Item -Path $kp.FullName -Destination $stageKpack -Force
           }
           $kpStaged = (Get-ChildItem -Path $stageKpack -File -ErrorAction SilentlyContinue).Count
-          Write-Host "Bundled $($foundMap.Count) DLLs, $rbStaged rocblas/library files (from $($rbDirs.Count) dirs), and $kpStaged .kpack files"
+          Write-Host "Bundled $($foundMap.Count) DLLs, $rbStaged rocblas/library files (pruned $rbPruned dead Tensile files, from $($rbDirs.Count) dirs), and $kpStaged .kpack files"
           if ($rbStaged -eq 0 -or $kpStaged -eq 0) {
             throw "Missing rocblas/library ($rbStaged) or blas_lib_*.kpack ($kpStaged) for targets $($env:GPU_TARGETS) under $searchRoot"
           }
@@ -261,7 +283,7 @@ jobs:
           Push-Location $stageRoot
           $packItems = @("bin")
           if ($kpStaged -gt 0) { $packItems += ".kpack" }
-          7z a -snl ..\llama-bin-win-rocm-x64.zip @packItems
+          7z a -mx=9 -snl ..\llama-bin-win-rocm-x64.zip @packItems
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "7z failed with exit code $LASTEXITCODE" }
           Pop-Location
 
@@ -280,7 +302,7 @@ jobs:
       - name: Install git & build dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libssl-dev
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libssl-dev zstd
 
       - name: Checkout
         uses: actions/checkout@v6
@@ -310,20 +332,23 @@ jobs:
           cp -L /usr/local/cuda/lib64/libcudart.so.12 ./build/bin/
           cp -L /usr/local/cuda/lib64/libcublas.so.12 ./build/bin/
           cp -L /usr/local/cuda/lib64/libcublasLt.so.12 ./build/bin/
-          tar -czvf llama-bin-ubuntu-cuda-12.8-x64.tar.gz -C ./build/bin .
+          rm -f ./build/bin/llama-tts ./build/bin/llama-llava-cli ./build/bin/llama-minicpmv-cli \
+                ./build/bin/llama-qwen2vl-cli ./build/bin/llama-gemma3-cli ./build/bin/llama-mtmd-debug \
+                ./build/bin/llama-results
+          tar -C ./build/bin -cf - . | zstd -19 -T0 -o llama-bin-ubuntu-cuda-12.8-x64.tar.zst
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: llama-bin-ubuntu-cuda-12.8-x64.tar.gz
-          path: llama-bin-ubuntu-cuda-12.8-x64.tar.gz
+          name: llama-bin-ubuntu-cuda-12.8-x64.tar.zst
+          path: llama-bin-ubuntu-cuda-12.8-x64.tar.zst
           archive: false
 
   ubuntu-rocm:
     name: ubuntu-rocm (x64)
     runs-on: ubuntu-24.04
     env:
-      ROCM_VERSION: '10.0.0'
+      ROCM_VERSION: '10.2.0'
       GPU_TARGETS: 'gfx908;gfx90a;gfx942;gfx950;gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1200;gfx1201'
     steps:
       - name: Checkout
@@ -335,7 +360,7 @@ jobs:
           tool-cache: true
 
       - name: Dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential git cmake ninja-build wget
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential git cmake ninja-build wget zstd
 
       - name: Setup ROCm
         run: |
@@ -365,6 +390,7 @@ jobs:
             -DGGML_CPU_ALL_VARIANTS=ON \
             -DGPU_TARGETS="${GPU_TARGETS}" \
             -DGGML_HIP=ON \
+            -DGGML_HIP_OFFLOAD_COMPRESS=ON \
             -DHIP_PLATFORM=amd \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF
@@ -373,13 +399,16 @@ jobs:
       - name: Pack
         run: |
           cp LICENSE ./build/bin/
-          tar -czvf llama-bin-ubuntu-rocm-x64.tar.gz -C ./build/bin .
+          rm -f ./build/bin/llama-tts ./build/bin/llama-llava-cli ./build/bin/llama-minicpmv-cli \
+                ./build/bin/llama-qwen2vl-cli ./build/bin/llama-gemma3-cli ./build/bin/llama-mtmd-debug \
+                ./build/bin/llama-results
+          tar -C ./build/bin -cf - . | zstd -19 -T0 -o llama-bin-ubuntu-rocm-x64.tar.zst
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: llama-bin-ubuntu-rocm-x64.tar.gz
-          path: llama-bin-ubuntu-rocm-x64.tar.gz
+          name: llama-bin-ubuntu-rocm-x64.tar.zst
+          path: llama-bin-ubuntu-rocm-x64.tar.zst
           archive: false
 
   publish:
@@ -412,9 +441,9 @@ jobs:
           unzip -q artifact/llama-bin-win-cpu-x64.zip -d "$temp_dir"
 
           # Windows CUDA: flat root layout
-          cp artifact/llama-bin-win-cuda-12.4-x64.zip "release/llama-emeans-${TAG}-win-cuda-12.4-x64.zip"
-          out_cuda=$(realpath "release/llama-emeans-${TAG}-win-cuda-12.4-x64.zip")
-          (cd "$temp_dir" && zip -q -r "$out_cuda" .)
+          cp artifact/llama-bin-win-cuda-12.8-x64.zip "release/llama-emeans-${TAG}-win-cuda-12.8-x64.zip"
+          out_cuda=$(realpath "release/llama-emeans-${TAG}-win-cuda-12.8-x64.zip")
+          (cd "$temp_dir" && zip -q -r -9 "$out_cuda" .)
 
           # Windows ROCm: bin/ + .kpack/ layout (rocblas.dll resolves ../.kpack/blas_lib_*.kpack)
           temp_rocm=$(mktemp -d)
@@ -422,11 +451,19 @@ jobs:
           cp -a "$temp_dir"/. "$temp_rocm/bin/"
           cp artifact/llama-bin-win-rocm-x64.zip "release/llama-emeans-${TAG}-win-rocm-x64.zip"
           out_rocm=$(realpath "release/llama-emeans-${TAG}-win-rocm-x64.zip")
-          (cd "$temp_rocm" && zip -q -r "$out_rocm" bin)
+          (cd "$temp_rocm" && zip -q -r -9 "$out_rocm" bin)
           rm -rf "$temp_dir" "$temp_rocm"
 
-          mv artifact/llama-bin-ubuntu-cuda-12.8-x64.tar.gz "release/llama-emeans-${TAG}-ubuntu-cuda-12.8-x64.tar.gz"
-          mv artifact/llama-bin-ubuntu-rocm-x64.tar.gz "release/llama-emeans-${TAG}-ubuntu-rocm-x64.tar.gz"
+          mv artifact/llama-bin-ubuntu-cuda-12.8-x64.tar.zst "release/llama-emeans-${TAG}-ubuntu-cuda-12.8-x64.tar.zst"
+          mv artifact/llama-bin-ubuntu-rocm-x64.tar.zst "release/llama-emeans-${TAG}-ubuntu-rocm-x64.tar.zst"
+
+          # Verify required runtime DLLs/files survived merge
+          for req in llama-server.exe ggml-cuda.dll cudart64_12.dll cublas64_12.dll cublasLt64_12.dll; do
+            unzip -Z1 "$out_cuda" | grep -qx "$req" || { echo "ERROR: missing $req in $out_cuda"; exit 1; }
+          done
+          for req in bin/llama-server.exe bin/ggml-hip.dll bin/rocblas/library/TensileLibrary_lazy_gfx1031.dat .kpack/blas_lib_gfx1031.kpack; do
+            unzip -Z1 "$out_rocm" | grep -qx "$req" || { echo "ERROR: missing $req in $out_rocm"; exit 1; }
+          done
 
           ls -lh release/
 
@@ -440,19 +477,20 @@ jobs:
           files: release/*
           body: |
             ### What's New in `${{ steps.tag.outputs.name }}`
-            - **Faster prompt reading & reply generation** on NVIDIA and AMD GPUs.
-            - **Much smoother speculative drafting** (`LAD` / `MTP`) — removes the slowdown at higher draft counts.
-            - **Better large-model support on 12 GB+ GPUs** — fixed a crash when `--moe-cache-mib` was passed alongside E-Means models, and made E-Means always use its built-in GPU memory cache.
-            - **Complete Windows AMD bundle** — now includes all required AMD math library files out of the box (no manual setup or extra env vars).
-            - **Now supports `NemoChonk-Nano-95B-A7B-Preview`** (plus `Qwen4-35B-A3B` and `Inkling-2-Mini`).
+            - **Out-of-the-box 12 GB GPU memory fitting** — lowered the minimum expert cache ratio floor to `0.05` and excluded host-resident token embeddings from the VRAM budget calculation.
+            - **Faster 2-matrix MoE decoding (`NemoChonk`)** — shared resolve + batched cold-fill across `up` and `down` projections halves per-layer dispatch overhead, and multi-turn prefill stays synchronized with the active cache table.
+            - **Compact speculative draft support (`NemoChonk`)** — supports lightweight dense-FFN draft heads and target-shared embeddings/output heads to cut draft memory dramatically.
+            - **Stability fixes** — fixed pruned-model device remap pointer handling, dense Hadamard rotation dispatch, and empty `get_rows` launches.
+            - **Fixed Windows NVIDIA runtime packaging** — now properly bundles `cudart64_12.dll`, `cublas64_12.dll`, and `cublasLt64_12.dll` (upgraded to CUDA 12.8 with compressed device binaries).
+            - **Much smaller downloads** — upgraded AMD builds to ROCm 10.2 with compressed GPU binaries, trimmed unused math tables and extra CLI tools, and switched Linux archives to `.tar.zst`.
 
-            Prebuilt self-contained `llama.cpp` binaries for **AMD and NVIDIA** (plus CPU fallback). Standard GPU drivers only — no CUDA Toolkit or ROCm SDK install required.
+            Prebuilt `llama.cpp` binaries for **AMD and NVIDIA** (plus CPU fallback). Standard GPU drivers only for Windows AMD, Windows NVIDIA, and Linux NVIDIA. **Linux AMD requires a system ROCm 10.2 install.**
 
             ### Downloads
-            - **Windows NVIDIA:** `llama-emeans-${{ steps.tag.outputs.name }}-win-cuda-12.4-x64.zip` *(binary: `.\llama-server.exe`)*
-            - **Windows AMD:** `llama-emeans-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(binary: `.\bin\llama-server.exe`)*
-            - **Linux NVIDIA:** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-cuda-12.8-x64.tar.gz` *(binary: `./llama-server`)*
-            - **Linux AMD:** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.gz` *(binary: `./llama-server`)*
+            - **Windows NVIDIA:** `llama-emeans-${{ steps.tag.outputs.name }}-win-cuda-12.8-x64.zip` *(self-contained; binary: `.\llama-server.exe`)*
+            - **Windows AMD:** `llama-emeans-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(self-contained; binary: `.\bin\llama-server.exe`)*
+            - **Linux NVIDIA:** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-cuda-12.8-x64.tar.zst` *(self-contained; binary: `./llama-server`)*
+            - **Linux AMD:** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.zst` *(uses system ROCm 10.2; binary: `./llama-server`)*
 
             ### Supported Models (Hugging Face)
             - [**`olnnn/NemoChonk-Nano-95B-EMEANS`**](https://huggingface.co/olnnn/NemoChonk-Nano-95B-EMEANS) *(single `.gguf`)*
