@@ -10,6 +10,7 @@
 #define EM_LAUNCH_BOUNDS      __attribute__((amdgpu_flat_work_group_size(256, 256)))
 #define EM_LAUNCH_BOUNDS_GEMV __attribute__((amdgpu_flat_work_group_size(256, 256)))
 #define EM_SHFL(v, lane, w)  __shfl((v), (lane), (w))
+#define EM_SHFL_UP(v, d)     __shfl_up((v), (d), 32)
 #define EM_SHFL_XOR(v, off)  __shfl_xor((v), (off), 32)
 #else
 #include <cuda_runtime.h>
@@ -55,6 +56,7 @@
 #define EM_LAUNCH_BOUNDS        __launch_bounds__(256)
 #define EM_LAUNCH_BOUNDS_GEMV   __launch_bounds__(256)
 #define EM_SHFL(v, lane, w)     __shfl_sync(0xFFFFFFFFu, (v), (lane), (w))
+#define EM_SHFL_UP(v, d)        __shfl_up_sync(0xFFFFFFFFu, (v), (d), 32)
 #define EM_SHFL_XOR(v, off)     __shfl_xor_sync(0xFFFFFFFFu, (v), (off), 32)
 #endif
 
@@ -566,7 +568,8 @@ __global__ void em_moe_build_tiles_kernel(
     constexpr int SHIFT = (BT == 16) ? 5 : 4;
     constexpr int DIV_S = (BT == 16) ? 4 : 3;
     __shared__ int s_cnt[512], s_off[512], s_toff[512];
-    const int tid = threadIdx.x, P = n_tok * n_used;
+    __shared__ int s_wp[8], s_wt[8];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, P = n_tok * n_used;
     for (int e = tid; e < n_exp; e += 256) s_cnt[e] = 0;
     __syncthreads();
     for (int p = tid; p < P; p += 256) {
@@ -576,14 +579,40 @@ __global__ void em_moe_build_tiles_kernel(
         atomicAdd(&s_cnt[e], 1);
     }
     __syncthreads();
-    if (tid == 0) {
-        int ap = 0, at = 0;
-        for (int e = 0; e < n_exp; ++e) {
-            int c = s_cnt[e]; s_off[e] = ap; s_toff[e] = at;
-            ap += c; at += (c + BT - 1) >> DIV_S; s_cnt[e] = s_off[e];
-        }
-        *d_num_tiles = at;
+    // Warp-parallel exclusive prefix scan for n_exp <= 512 (2 experts/thread, 8 warps).
+    const int e0 = tid * 2, e1 = e0 + 1;
+    const int c0 = (e0 < n_exp) ? s_cnt[e0] : 0;
+    const int c1 = (e1 < n_exp) ? s_cnt[e1] : 0;
+    const int t0 = (c0 + BT - 1) >> DIV_S;
+    const int t1 = (c1 + BT - 1) >> DIV_S;
+    int p_sum = c0 + c1, t_sum = t0 + t1;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up_p = EM_SHFL_UP(p_sum, d);
+        const int up_t = EM_SHFL_UP(t_sum, d);
+        if (lane >= d) { p_sum += up_p; t_sum += up_t; }
     }
+    if (lane == 31) { s_wp[warp] = p_sum; s_wt[warp] = t_sum; }
+    __syncthreads();
+    if (warp == 0) {
+        int wp = (lane < 8) ? s_wp[lane] : 0;
+        int wt = (lane < 8) ? s_wt[lane] : 0;
+        #pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            const int up_p = EM_SHFL_UP(wp, d);
+            const int up_t = EM_SHFL_UP(wt, d);
+            if (lane >= d) { wp += up_p; wt += up_t; }
+        }
+        if (lane < 8) { s_wp[lane] = wp; s_wt[lane] = wt; }
+    }
+    __syncthreads();
+    const int base_p = (warp > 0) ? s_wp[warp - 1] : 0;
+    const int base_t = (warp > 0) ? s_wt[warp - 1] : 0;
+    const int off0   = base_p + p_sum - (c0 + c1);
+    const int toff0  = base_t + t_sum - (t0 + t1);
+    if (e0 < n_exp) { s_off[e0] = off0;      s_toff[e0] = toff0;      s_cnt[e0] = off0;      }
+    if (e1 < n_exp) { s_off[e1] = off0 + c0; s_toff[e1] = toff0 + t0; s_cnt[e1] = off0 + c0; }
+    if (tid == 0) *d_num_tiles = s_wt[7];
     __syncthreads();
     for (int p = tid; p < P; p += 256) {
         const int tok = p / n_used, slot = p - tok * n_used;
@@ -631,9 +660,10 @@ void em_gemm_lds_moe_kernel(
         else return;
     }
 
+    constexpr int SMEM_BT = (BT >= 16) ? BT : 1;
     __shared__ uint32_t s_pairs[BT];
     __shared__ size_t   s_xbase[BT];
-    __shared__ uint32_t s_x0[BT][32], s_x1[BT][32], s_x2[BT][32], s_x3[BT][32];
+    __shared__ uint32_t s_x0[SMEM_BT][32], s_x1[SMEM_BT][32], s_x2[SMEM_BT][32], s_x3[SMEM_BT][32];
     if (tid < cnt) {
         const uint32_t pr = sorted_pairs[pstart + tid];
         s_pairs[tid] = pr;
@@ -683,7 +713,8 @@ void em_gemm_lds_moe_kernel(
             if (valid) {
                 const int xl = half_w ? c : lane;
                 #pragma unroll
-                for (int b = 0; b < BT; ++b) if (b < cnt) {
+                for (int b = 0; b < BT; ++b) {
+                    if (b >= cnt) break;
                     em_gacc_t gb = gv[b];
                     if constexpr (BT >= 16) {
                         gb = em_gacc_fdot2(wh2[0], s_x0[b][xl], gb); gb = em_gacc_fdot2(wh2[1], s_x1[b][xl], gb);
@@ -699,12 +730,17 @@ void em_gemm_lds_moe_kernel(
             if constexpr (BT >= 16) __syncthreads();
         }
         #pragma unroll
-        for (int b = 0; b < BT; ++b) if (b < cnt) acc[b] = fmaf(em_gacc_to_f32(gv[b]), dec.sc_row, acc[b]);
+        for (int b = 0; b < BT; ++b) {
+            if (b >= cnt) break;
+            acc[b] = fmaf(em_gacc_to_f32(gv[b]), dec.sc_row, acc[b]);
+        }
     }
     if (row < N) {
         const int out_row = is_w13 ? ((row & 1) ? ((N >> 1) + (row >> 1)) : (row >> 1)) : row;
         const bool is_leader = half_w ? ((lane & 15) == 0) : (lane == 0);
-        for (int b = 0; b < cnt; ++b) {
+        #pragma unroll
+        for (int b = 0; b < BT; ++b) {
+            if (b >= cnt) break;
             const float sb = half_w ? em_wave16_sum(acc[b]) : em_wave32_sum(acc[b]);
             if (is_leader) {
                 const uint32_t pr = s_pairs[b];

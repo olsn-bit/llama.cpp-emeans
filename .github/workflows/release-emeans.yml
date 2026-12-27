@@ -429,22 +429,25 @@ jobs:
           prerelease: false
           files: release/*
           body: |
-            Prebuilt self-contained `llama.cpp` binaries with native **E-Means** HIP/CUDA kernels (all 8 formats: `EM1D_Q3/Q4/Q5/Q6/Q8`, `EM2D_K8/K16/K32`). No CUDA Toolkit or ROCm SDK install required — standard GPU drivers only.
+            Now supports **NemoChonk-Nano-95B-A7B-Preview**.
+
+            Prebuilt self-contained `llama.cpp` binaries with native **E-Means** GPU kernels for **AMD and NVIDIA** (plus CPU fallback) across all 8 formats (`EM1D_Q3/Q4/Q5/Q6/Q8`, `EM2D_K8/K16/K32`). Standard GPU drivers only — no CUDA Toolkit or ROCm SDK install required.
 
             ### Downloads
             - **Windows NVIDIA (CUDA 12.4):** `llama-emeans-${{ steps.tag.outputs.name }}-win-cuda-12.4-x64.zip` *(binary: `.\llama-server.exe`)*
-            - **Windows AMD (ROCm / HIP, RDNA 2–4 & Strix Halo):** `llama-emeans-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(binary: `.\bin\llama-server.exe`)*
-            - **Linux NVIDIA (Ubuntu CUDA 12.8):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-cuda-12.8-x64.tar.gz`
-            - **Linux AMD (Ubuntu ROCm / HIP):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.gz`
+            - **Windows AMD (ROCm / HIP):** `llama-emeans-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(binary: `.\bin\llama-server.exe`)*
+            - **Linux NVIDIA (Ubuntu CUDA 12.8):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-cuda-12.8-x64.tar.gz` *(binary: `./llama-server`)*
+            - **Linux AMD (Ubuntu ROCm / HIP):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.gz` *(binary: `./llama-server`)*
 
             ### Supported Models (Hugging Face)
-            - [**`olnnn/Qwen4-35B-A3B-EMEANS`**](https://huggingface.co/olnnn/Qwen4-35B-A3B-EMEANS)
-            - [**`olnnn/Inkling-2-Mini-EMEANS`**](https://huggingface.co/olnnn/Inkling-2-Mini-EMEANS)
+            - [**`olnnn/NemoChonk-Nano-95B-EMEANS`**](https://huggingface.co/olnnn/NemoChonk-Nano-95B-EMEANS) *(single `.gguf`)*
+            - [**`olnnn/Qwen4-35B-A3B-EMEANS`**](https://huggingface.co/olnnn/Qwen4-35B-A3B-EMEANS) *(single `.gguf`)*
+            - [**`olnnn/Inkling-2-Mini-EMEANS`**](https://huggingface.co/olnnn/Inkling-2-Mini-EMEANS) *(`.emns` + metadata stub — requires `EMEANS_MODEL`, see its card)*
 
-            ### Quick Start (Any E-Means `.gguf`)
-            1. Download & unzip the archive for your GPU, plus any `.gguf` from **Supported Models** above.
-            2. Start `llama-server` *(use `.\bin\llama-server.exe` on Windows ROCm, `./llama-server` on Linux)*:
+            ### Quick Start (E-Means `.gguf`)
+            1. Extract the archive for your OS/GPU and download a model from **Supported Models** above.
+            2. Start `llama-server` *(swap binary path per **Downloads**; see each model card for 12 GB/offload flags)*:
                ```powershell
                .\llama-server.exe -m <model>.gguf -c 32768 -ngl 99 -np 1 -fa on -ctk q4_0 -ctv q4_0 --fit off --jinja --port 8080
                ```
-            3. Open `http://127.0.0.1:8080` in your browser, or connect any OpenAI-compatible client to `http://127.0.0.1:8080/v1`.
+            3. Open `http://127.0.0.1:8080` or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.

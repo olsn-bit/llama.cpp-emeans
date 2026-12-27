@@ -16,6 +16,14 @@ static inline int em_gemm_2d_min_tok() {
     return val;
 }
 
+static inline int em_gemv_max_tok() {
+    static const int val = []() {
+        const char * e = getenv("EMEANS_GEMV_MAX_TOK");
+        return (!e || !e[0]) ? 1 : atoi(e);
+    }();
+    return val;
+}
+
 // ============================================================================
 // 1. Profiler, Lean Native Registry & Public Dispatch Hooks
 // ============================================================================
@@ -472,7 +480,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
     const size_t x_elems = (size_t)n_tokens * (size_t)ne11 * (size_t)K;
     const int    P_x     = n_tokens * n_used;
     EmLayerTriple * tr_x = nullptr;
-    if (em->cache && n_tokens <= 16 && P_x <= 256 && n_experts <= 256 &&
+    if (em->cache && n_tokens <= 16 && P_x <= 256 && n_experts <= 512 &&
         (em->role == 1 || em->role == 2) && em->blk_id >= 0) {
         auto & stx = emns_state();
         auto itx = stx.layer_triples.find(em->blk_id);
@@ -538,8 +546,8 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                     const int budget_cap = (int)(24ULL * 1024 * 1024 / c.total_exp_bytes());
                     stage_cap = std::min(n_experts, std::min(max_over64, budget_cap));
                 }
-                const int max_tiles = (P + 63) / 64 + n_experts;
-                const int grid_tiles = (P <= n_experts) ? P : max_tiles;
+                const int max_tiles = std::min(P, (P + 63) / 64 + n_experts);
+                const int grid_tiles = max_tiles;
                 ggml_cuda_pool_alloc<uint32_t> d_pairs(ctx.pool(), (size_t)P);
                 ggml_cuda_pool_alloc<uint2>    d_tiles(ctx.pool(), (size_t)max_tiles);
                 ggml_cuda_pool_alloc<int32_t>  d_nt(ctx.pool(), 1);
@@ -592,8 +600,8 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
             }
             const bool use_bt16 = (n_tokens >= 16);
             const int BT = use_bt16 ? 16 : 8;
-            const int max_tiles = (P + BT - 1) / BT + n_experts;
-            const int grid_tiles = (P <= n_experts) ? P : max_tiles;
+            const int max_tiles = std::min(P, (P + BT - 1) / BT + n_experts);
+            const int grid_tiles = max_tiles;
             ggml_cuda_pool_alloc<uint32_t> d_pairs(ctx.pool(), (size_t)P);
             ggml_cuda_pool_alloc<uint2>    d_tiles(ctx.pool(), (size_t)max_tiles);
             ggml_cuda_pool_alloc<int32_t>  d_nt(ctx.pool(), 1);
@@ -633,7 +641,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
 
         // --- SMART Triple Decode (n_tokens <= 16, ONE batched cold-fill + shared resolve) ---
         const int P = n_tokens * n_used;
-        if (tr && P <= 256 && n_experts <= 256 && em->role >= 1 && em->role <= 3) {
+        if (tr && P <= 256 && n_experts <= 512 && em->role >= 1 && em->role <= 3) {
             auto launch_fill_triple = [&](const EmExpertCache & ref_c) {
                 if (!tr->up || !tr->gate || !tr->down) return;
                 if (!tr->up->cache || !tr->gate->cache || !tr->down->cache) return;
@@ -839,8 +847,8 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
             ids_ptr = d_remapped.get(); eff_nb1 = n_used;
         }
         const int P = n_tokens * n_used;
-        const int max_tiles = (P + 63) / 64 + n_experts;
-        const int grid_tiles = (P <= n_experts) ? P : max_tiles;
+        const int max_tiles = std::min(P, (P + 63) / 64 + n_experts);
+        const int grid_tiles = max_tiles;
         ggml_cuda_pool_alloc<uint32_t> d_pairs(ctx.pool(), (size_t)P);
         ggml_cuda_pool_alloc<uint2>    d_tiles(ctx.pool(), (size_t)max_tiles);
         ggml_cuda_pool_alloc<int32_t>  d_nt(ctx.pool(), 1);
@@ -854,7 +862,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
         });
         return true;
     }
-    if (n_tokens < 4 || n_experts > 512) {
+    if (n_tokens <= em_gemv_max_tok() || n_experts > 512) {
         const int32_t * rmp = has_remap ? em->ptr<int32_t>("remap") : nullptr;
         em_dispatch_moe_fmt(em->fmt, [&](auto ft) {
             em_gemv_moe_kernel<ft.value><<<dim3(gx_full, n_used, n_tokens), 256, 0, stream>>>(
@@ -873,7 +881,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
     }
     const int P = n_tokens * n_used;
     const bool bt16 = (n_tokens >= 16);
-    const int BT = bt16 ? 16 : 8, max_tiles = (P + BT - 1) / BT + n_experts;
+    const int BT = bt16 ? 16 : 8, max_tiles = std::min(P, (P + BT - 1) / BT + n_experts);
     ggml_cuda_pool_alloc<uint32_t> d_pairs(ctx.pool(), (size_t)P);
     ggml_cuda_pool_alloc<uint2>    d_tiles(ctx.pool(), (size_t)max_tiles);
     ggml_cuda_pool_alloc<int32_t>  d_nt(ctx.pool(), 1);
