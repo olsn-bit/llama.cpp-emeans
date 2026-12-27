@@ -2406,6 +2406,75 @@ mul_mat_f32_m1_cuda(
         dst[n] = sum;
     }
 }
+
+// Fast tiny-weight huge-N F32 GEMM: src0 = [K, M, 1, 1], src1 = [K, N, 1, 1], dst = [M, N, 1, 1]
+// with K, M in {1, 3} and huge N (e.g. NemoChonk [3x1]x[3x11.2M], [3x3]x[3x11.2M], [1x3]x[1x11.2M]).
+// Keeps src0 in registers, zero warp sync, zero rocBLAS SGEMM fallback!
+template <int K, int M>
+static __global__ void __launch_bounds__(256)
+mul_mat_f32_tiny_n_kernel(
+        const char * __restrict__ src0,
+        const char * __restrict__ src1,
+        char * __restrict__       dst,
+        int64_t N,
+        size_t nb00, size_t nb01,
+        size_t nb10, size_t nb11,
+        size_t db0,  size_t db1) {
+    float a[M][K];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            a[m][k] = *reinterpret_cast<const float *>(src0 + m * nb01 + k * nb00);
+        }
+    }
+    for (int64_t n = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; n < N; n += (int64_t) blockDim.x * gridDim.x) {
+        const char * bp = src1 + n * nb11;
+        char *       dp = dst  + n * db1;
+        float bv[K];
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            bv[k] = *reinterpret_cast<const float *>(bp + k * nb10);
+        }
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < K; ++k) acc = fmaf(a[m][k], bv[k], acc);
+            *reinterpret_cast<float *>(dp + m * db0) = acc;
+        }
+    }
+}
+
+static bool em_fast_tiny_f32_enabled() {
+    static const bool en = []() {
+        const char * e = getenv("EMEANS_FAST_TINY_F32");
+        return !e || !e[0] || e[0] != '0';
+    }();
+    return en;
+}
+
+static bool ggml_cuda_try_tiny_batched_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (!em_fast_tiny_f32_enabled()) return false;
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
+    if ((K != 3 && K != 1) || (M != 1 && M != 3)) return false;
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
+    if (N < 1024) return false;
+    const int64_t blocks = std::min<int64_t>((N + 255) / 256, 65535);
+    auto launch = [&](auto tk, auto tm) {
+        mul_mat_f32_tiny_n_kernel<tk.value, tm.value><<<(unsigned)blocks, 256, 0, ctx.stream()>>>(
+            (const char *)src0->data, (const char *)src1->data, (char *)dst->data, N,
+            src0->nb[0], src0->nb[1],
+            src1->nb[0], src1->nb[1],
+            dst->nb[0],  dst->nb[1]);
+    };
+    if      (K == 3 && M == 1) launch(std::integral_constant<int,3>{}, std::integral_constant<int,1>{});
+    else if (K == 3 && M == 3) launch(std::integral_constant<int,3>{}, std::integral_constant<int,3>{});
+    else if (K == 1 && M == 3) launch(std::integral_constant<int,1>{}, std::integral_constant<int,3>{});
+    else return false;
+    return true;
+}
 #endif // GGML_USE_HIP
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
@@ -2427,6 +2496,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
 #ifdef GGML_USE_HIP
+    if (ggml_cuda_try_tiny_batched_f32(ctx, src0, src1, dst)) {
+        return false;
+    }
     // Fast FP32 prefill kernels for small-M F32 weights (avoids slow rocBLAS SGEMM on RDNA2).
     // The batch threshold matches the MMVF limit, so the [MMVF_MAX_BATCH_SIZE+1 .. 16] band no longer
     // falls through to the slow rocBLAS SGEMM path.
@@ -3404,21 +3476,23 @@ struct ggml_cuda_op_prof_t {
             ent.ms += (double)dt;
         }
     }
+    void dump_phase(int p, bool clear_after) {
+        if (tab[p].empty()) return;
+        std::vector<std::pair<std::string, Entry>> v(tab[p].begin(), tab[p].end());
+        std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+        double tot = 0.0; for (const auto & kv : v) tot += kv.second.ms;
+        fprintf(stderr, "\n=== [op-prof] %s TOTAL GPU OPS = %.1f ms ===\n", p == 0 ? "DECODE" : "PREFILL", tot);
+        for (size_t i = 0; i < std::min<size_t>(20, v.size()); ++i) {
+            fprintf(stderr, "  %-28s | calls=%6llu | %7.1f ms (%4.1f%%)\n",
+                    v[i].first.c_str(), (unsigned long long)v[i].second.calls,
+                    v[i].second.ms, tot > 0 ? 100.0 * v[i].second.ms / tot : 0.0);
+        }
+        fflush(stderr);
+        if (clear_after) tab[p].clear();
+    }
     ~ggml_cuda_op_prof_t() {
         if (!ggml_cuda_op_profile_enabled()) return;
-        for (int p = 0; p < 2; ++p) {
-            if (tab[p].empty()) continue;
-            std::vector<std::pair<std::string, Entry>> v(tab[p].begin(), tab[p].end());
-            std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
-            double tot = 0.0; for (const auto & kv : v) tot += kv.second.ms;
-            fprintf(stderr, "\n=== [op-prof] %s TOTAL GPU OPS = %.1f ms ===\n", p == 0 ? "DECODE" : "PREFILL", tot);
-            for (size_t i = 0; i < std::min<size_t>(20, v.size()); ++i) {
-                fprintf(stderr, "  %-28s | calls=%6llu | %7.1f ms (%4.1f%%)\n",
-                        v[i].first.c_str(), (unsigned long long)v[i].second.calls,
-                        v[i].second.ms, tot > 0 ? 100.0 * v[i].second.ms / tot : 0.0);
-            }
-            fflush(stderr);
-        }
+        for (int p = 0; p < 2; ++p) dump_phase(p, false);
     }
 };
 static ggml_cuda_op_prof_t & ggml_cuda_op_prof() { static ggml_cuda_op_prof_t p; return p; }
@@ -3828,8 +3902,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
                         k += std::string(":") + ggml_type_name(node->src[0]->type);
                         if (node->src[0]->buffer && (ggml_backend_buft_is_cuda_host(node->src[0]->buffer->buft) || ggml_backend_buft_is_cuda_emeans_host(node->src[0]->buffer->buft))) k += "(HOST)";
+                        if (node->src[0]->type == GGML_TYPE_F32 && node->src[1]) {
+                            char sh[96];
+                            snprintf(sh, sizeof(sh), "[%lldx%lldx%lldx%lld]",
+                                     (long long)node->src[0]->ne[0], (long long)node->src[0]->ne[1],
+                                     (long long)node->src[1]->ne[1], (long long)node->src[0]->ne[2]);
+                            k += sh;
+                        }
                     } else if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]) {
                         k += std::string(":") + ggml_type_name(node->src[0]->type);
+                    } else if (node->op == GGML_OP_CONCAT && node->src[0] && node->src[1]) {
+                        const int32_t cdim = ((const int32_t *)node->op_params)[0];
+                        char sh[128];
+                        snprintf(sh, sizeof(sh), "[d%d:%lldx%lld|%lld,%lld|c%d%d]",
+                                 cdim, (long long)node->ne[0], (long long)node->ne[1],
+                                 (long long)node->src[0]->ne[cdim], (long long)node->src[1]->ne[cdim],
+                                 ggml_is_contiguous_to_3(node->src[0]) ? 1 : 0,
+                                 ggml_is_contiguous_to_3(node->src[1]) ? 1 : 0);
+                        k += sh;
                     }
                     ggml_cuda_op_prof().record(op_phase, k, cuda_ctx->stream(), false);
                 }
@@ -3844,6 +3934,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+            if (ggml_cuda_op_profile_enabled()) {
+                ggml_cuda_op_prof().dump_phase(1, true);
+            }
         }
 
 #ifdef USE_CUDA_GRAPH

@@ -1729,6 +1729,23 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.no_alloc                    = params.no_alloc;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
+    // Auto -ub-aware VRAM reserve for E-Means GPU-LRU auto-fit so larger ubatch
+    // compute buffers (-ub > 512) do not spill into WDDM shared RAM.
+    if (params.n_ubatch > 512) {
+        const char * cur_res = getenv("EMEANS_VRAM_RESERVE_MIB");
+        if (!cur_res || !cur_res[0]) {
+            const uint32_t extra = (params.n_ubatch - 512) / 2;
+            const uint32_t res_mib = std::min<uint32_t>(4608, 2048 + extra);
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%u", res_mib);
+#ifdef _WIN32
+            _putenv_s("EMEANS_VRAM_RESERVE_MIB", buf);
+#else
+            setenv("EMEANS_VRAM_RESERVE_MIB", buf, 0);
+#endif
+        }
+    }
+
     return mparams;
 }
 

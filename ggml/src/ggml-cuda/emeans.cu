@@ -2,6 +2,7 @@
 #include "emeans-codec.cuh"
 #include "emeans-lru.cuh"
 #include "emeans-gemm.cuh"
+#include "emeans-prefill.cuh"
 #include "emeans-invariants.h"
 #include "emeans_default_qwen4_profile.h"
 #include "ggml-cuda.h"
@@ -558,8 +559,119 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                 ids_ptr = d_remapped.get(); eff_ids_nb1 = n_used;
             }
             const int P = n_tokens * n_used;
+            const int pf_mode = (n_tokens >= em_prefill_min_tok() && n_experts <= 512 &&
+                                 d_e2s_ptr != nullptr && cold_h_pk.p[0] != nullptr)
+                                ? em_prefill_stage_mode() : 0;
+            const int pf_gemm_pref = em_prefill_gemm_mode(); // 0=auto, 1=gemm2d, 2=lds16
             const int min_tok = em_gemm_2d_min_tok();
-            if (min_tok > 0 && n_tokens >= min_tok && n_experts <= 512 && (K % 64 == 0)) {
+            const bool use_gemm2d = (K % 64 == 0) && n_experts <= 512 &&
+                ((pf_gemm_pref == 1) || (pf_gemm_pref == 0 && min_tok > 0 && n_tokens >= min_tok));
+
+            // --- v0.6.3 Bulk-DMA Chunked / Async Double-Buffered Prefill Path ---
+            if (pf_mode > 0) {
+                const int W = em_prefill_stage_w();
+                const int fill_blocks = em_prefill_fill_blocks();
+                const bool do_async = (pf_mode == 2);
+                const int max_tiles = use_gemm2d
+                    ? std::min(P, (P + 63) / 64 + n_experts)
+                    : std::min(P, (P + 15) / 16 + n_experts);
+
+                uint64_t plane_off[4] = {};
+                uint64_t chunk_bytes = 0;
+                for (int p = 0; p < 4; ++p) {
+                    plane_off[p] = chunk_bytes;
+                    chunk_bytes += (uint64_t)c.exp_bytes[p] * (uint64_t)W;
+                }
+                auto & pfx = em_prefill_ctx(ctx.device);
+                if (pfx.ensure((size_t)chunk_bytes, (size_t)max_tiles)) {
+                    ggml_cuda_pool_alloc<uint32_t> d_pairs(ctx.pool(), (size_t)P);
+                    ggml_cuda_pool_alloc<uint2>    d_tiles(ctx.pool(), (size_t)max_tiles);
+                    ggml_cuda_pool_alloc<int32_t>  d_nt(ctx.pool(), 1);
+
+                    if (use_gemm2d) {
+                        em_moe_build_tiles64_kernel<<<1, 256, 0, stream>>>(
+                            ids_ptr, d_pairs.get(), d_tiles.get(), d_nt.get(), nullptr,
+                            n_tokens, n_used, n_experts, eff_ids_nb1);
+                        em_prefill_partition_tiles_kernel<7><<<1, 256, 0, stream>>>(
+                            d_e2s_ptr, d_tiles.get(), d_nt.get(), n_experts, W,
+                            pfx.d_prefill_e2s, pfx.d_exp_seen, pfx.d_cold_exp, pfx.d_exp_chunk,
+                            pfx.d_hot_tiles, pfx.d_cold_tiles, pfx.d_meta);
+                    } else {
+                        em_moe_build_tiles_kernel<16><<<1, 256, 0, stream>>>(
+                            ids_ptr, d_pairs.get(), d_tiles.get(), d_nt.get(),
+                            n_tokens, n_used, n_experts, eff_ids_nb1);
+                        em_prefill_partition_tiles_kernel<5><<<1, 256, 0, stream>>>(
+                            d_e2s_ptr, d_tiles.get(), d_nt.get(), n_experts, W,
+                            pfx.d_prefill_e2s, pfx.d_exp_seen, pfx.d_cold_exp, pfx.d_exp_chunk,
+                            pfx.d_hot_tiles, pfx.d_cold_tiles, pfx.d_meta);
+                    }
+                    (void)hipEventRecord(pfx.ev_part_done, stream);
+                    (void)hipEventSynchronize(pfx.ev_part_done);
+
+                    const EmPrefillMeta & meta = *pfx.h_meta;
+                    const int nc = meta.n_chunks;
+
+                    EmFillTarget tgt_base{};
+                    const EmPlanePack hp = c.h_pack();
+                    for (int p = 0; p < 4; ++p) {
+                        tgt_base.h_src[p] = reinterpret_cast<const uint8_t *>(hp.p[p]);
+                        tgt_base.d_off[p] = plane_off[p];
+                        tgt_base.eb[p]    = c.exp_bytes[p];
+                    }
+                    auto make_stage_pk = [&](uint8_t * buf) {
+                        EmPlanePack spk;
+                        for (int p = 0; p < 4; ++p) spk.p[p] = c.exp_bytes[p] ? (buf + plane_off[p]) : nullptr;
+                        return spk;
+                    };
+                    auto launch_gemm_tiles = [&](const uint2 * tiles_ptr, int tile_cnt, const EmPlanePack & stage_pk) {
+                        if (tile_cnt <= 0) return;
+                        if (use_gemm2d) {
+                            em_dispatch_moe_fmt(em->fmt, [&](auto ft) {
+                                em_gemm_2d_moe_kernel<ft.value><<<dim3((N + 63) / 64, tile_cnt), 256, 0, stream>>>(
+                                    d_pk, d_pairs.get(), tiles_ptr, nullptr, x_h2, (float *)dst->data,
+                                    N, K, ne11, is_w13, y_nb1, y_nb2, pfx.d_prefill_e2s, cold_h_pk, stage_pk);
+                            });
+                        } else {
+                            em_dispatch_moe_fmt(em->fmt, [&](auto ft) {
+                                em_gemm_lds_moe_kernel<ft.value, 16><<<dim3(gx, tile_cnt), 256, 0, stream>>>(
+                                    d_pk, d_pairs.get(), tiles_ptr, nullptr, x_h2, (float *)dst->data,
+                                    N, K, ne11, is_w13, y_nb1, y_nb2, pfx.d_prefill_e2s, cold_h_pk, stage_pk);
+                            });
+                        }
+                    };
+
+                    if (do_async && nc > 0) {
+                        (void)hipStreamWaitEvent(pfx.s_dma, pfx.ev_part_done, 0);
+                        em_prefill_copy_chunk(fill_blocks, meta, 0, pfx.d_buf[0], tgt_base, pfx, pfx.s_dma);
+                        (void)hipEventRecord(pfx.ev_dma_done[0], pfx.s_dma);
+
+                        launch_gemm_tiles(pfx.d_hot_tiles, meta.hot_nt, EmPlanePack{});
+
+                        for (int ch = 0; ch < nc; ++ch) {
+                            const int bi = ch & 1;
+                            (void)hipStreamWaitEvent(stream, pfx.ev_dma_done[bi], 0);
+                            if (ch + 1 < nc) {
+                                const int nbi = (ch + 1) & 1;
+                                if (ch + 1 >= 2) (void)hipStreamWaitEvent(pfx.s_dma, pfx.ev_comp_done[nbi], 0);
+                                em_prefill_copy_chunk(fill_blocks, meta, ch + 1, pfx.d_buf[nbi], tgt_base, pfx, pfx.s_dma);
+                                (void)hipEventRecord(pfx.ev_dma_done[nbi], pfx.s_dma);
+                            }
+                            launch_gemm_tiles(pfx.d_cold_tiles + meta.chunk_tile_off[ch], meta.chunk_tile_cnt[ch], make_stage_pk(pfx.d_buf[bi]));
+                            (void)hipEventRecord(pfx.ev_comp_done[bi], stream);
+                        }
+                        (void)hipStreamWaitEvent(stream, pfx.ev_dma_done[(nc - 1) & 1], 0);
+                    } else {
+                        launch_gemm_tiles(pfx.d_hot_tiles, meta.hot_nt, EmPlanePack{});
+                        for (int ch = 0; ch < nc; ++ch) {
+                            em_prefill_copy_chunk(fill_blocks, meta, ch, pfx.d_buf[0], tgt_base, pfx, stream);
+                            launch_gemm_tiles(pfx.d_cold_tiles + meta.chunk_tile_off[ch], meta.chunk_tile_cnt[ch], make_stage_pk(pfx.d_buf[0]));
+                        }
+                    }
+                    return;
+                }
+            }
+
+            if (use_gemm2d) {
                 const bool try_stage = (n_tokens >= 256 && c.total_exp_bytes() > 0 &&
                                         d_e2s_ptr != nullptr && cold_h_pk.p[0] != nullptr);
                 int stage_cap = 0;

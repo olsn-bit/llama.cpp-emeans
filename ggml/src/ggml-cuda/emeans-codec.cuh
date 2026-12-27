@@ -638,7 +638,8 @@ void em_gemm_lds_moe_kernel(
     const uint2 * __restrict__ tiles, const int32_t * __restrict__ d_num_tiles,
     const uint32_t * __restrict__ x_h2, float * __restrict__ y_all,
     int N, int K, int ne11, int is_w13, int64_t y_nb1, int64_t y_nb2,
-    const int32_t * __restrict__ d_e2s, EmPlanePack h_pack)
+    const int32_t * __restrict__ d_e2s, EmPlanePack h_pack,
+    EmPlanePack stage_pk = EmPlanePack{})
 {
     const int tile_id = blockIdx.y;
     if (d_num_tiles != nullptr && tile_id >= d_num_tiles[0]) return;
@@ -656,6 +657,7 @@ void em_gemm_lds_moe_kernel(
     } else if (d_e2s != nullptr) {
         const int cs = d_e2s[e];
         if (cs >= 0) e = cs;
+        else if (cs <= -2 && stage_pk.p[0] != nullptr) { w_pack = stage_pk; e = -(cs + 2); }
         else if (cs == -1 && h_pack.p[0] != nullptr) w_pack = h_pack;
         else return;
     }
