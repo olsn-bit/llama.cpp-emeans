@@ -223,9 +223,16 @@ jobs:
             Copy-Item -Path $kv.Value -Destination $stageBin -Force
           }
 
-          # Copy rocblas/library, hipblaslt/library, and .kpack files for targeted RDNA archs (works across ROCm 7.x and 10.x layouts)
+          # Install per-arch device wheels (ROCm 10.0.0 modular wheels put rocblas/library & .kpack here)
+          $devPkgs = ($env:GPU_TARGETS -split ';') | Where-Object { $_ } | ForEach-Object { "rocm-sdk-device-$($_)==$($env:ROCM_VERSION)" }
+          & C:\TheRock\build\.venv\Scripts\python.exe -m pip install --no-deps --index-url https://stable.repo.amd.com/rocm/whl-next/ @devPkgs
+          if ($LASTEXITCODE -ne 0) { throw "pip install rocm-sdk-device wheels failed with exit code $LASTEXITCODE" }
+
+          # Copy rocblas/library and blas_lib_*.kpack for targeted RDNA archs (works across ROCm 7.x and 10.x layouts)
           $targetRegex = ($env:GPU_TARGETS -split ';') -join '|'
-          $rbDirs = Get-ChildItem -Path $rocmSite -Directory -Recurse -Filter "rocblas" -ErrorAction SilentlyContinue |
+          $libRoot = Join-Path $rocmSite "_rocm_sdk_libraries"
+          $searchRoot = if (Test-Path $libRoot) { $libRoot } else { $rocmSite }
+          $rbDirs = Get-ChildItem -Path $searchRoot -Directory -Recurse -Filter "rocblas" -ErrorAction SilentlyContinue |
             ForEach-Object { Join-Path $_.FullName "library" } | Where-Object { Test-Path $_ } | Select-Object -Unique
           foreach ($rbSrc in $rbDirs) {
             Get-ChildItem -Path $rbSrc -File -Recurse -ErrorAction SilentlyContinue | Where-Object {
@@ -236,7 +243,7 @@ jobs:
           }
           $rbStaged = (Get-ChildItem -Path $stageRbLib -File -ErrorAction SilentlyContinue).Count
 
-          $kpFiles = Get-ChildItem -Path $rocmSite -Filter "*.kpack" -File -Recurse -ErrorAction SilentlyContinue | Where-Object {
+          $kpFiles = Get-ChildItem -Path $searchRoot -Filter "blas_lib_*.kpack" -File -Force -Recurse -ErrorAction SilentlyContinue | Where-Object {
             ($_.Name -match $targetRegex) -or ($_.Name -notmatch 'gfx\d+')
           }
           foreach ($kp in $kpFiles) {
@@ -244,8 +251,11 @@ jobs:
           }
           $kpStaged = (Get-ChildItem -Path $stageKpack -File -ErrorAction SilentlyContinue).Count
           Write-Host "Bundled $($foundMap.Count) DLLs, $rbStaged rocblas/library files (from $($rbDirs.Count) dirs), and $kpStaged .kpack files"
-          if ($rbStaged -eq 0 -and $kpStaged -eq 0) {
-            Write-Warning "No rocblas/library or .kpack files matched targets $($env:GPU_TARGETS) under $rocmSite (continuing with bundled DLLs)"
+          if ($rbStaged -eq 0 -or $kpStaged -eq 0) {
+            throw "Missing rocblas/library ($rbStaged) or blas_lib_*.kpack ($kpStaged) for targets $($env:GPU_TARGETS) under $searchRoot"
+          }
+          if (-not (Test-Path (Join-Path $stageRbLib "TensileLibrary_lazy_gfx1031.dat")) -or -not (Test-Path (Join-Path $stageKpack "blas_lib_gfx1031.kpack"))) {
+            throw "gfx1031 rocBLAS TensileLibrary/kpack sanity check failed"
           }
 
           Push-Location $stageRoot
@@ -429,25 +439,30 @@ jobs:
           prerelease: false
           files: release/*
           body: |
-            Now supports **NemoChonk-Nano-95B-A7B-Preview**.
+            ### What's New in `${{ steps.tag.outputs.name }}`
+            - **Faster prompt reading & reply generation** on NVIDIA and AMD GPUs.
+            - **Much smoother speculative drafting** (`LAD` / `MTP`) — removes the slowdown at higher draft counts.
+            - **Better large-model support on 12 GB+ GPUs** — fixed a crash when `--moe-cache-mib` was passed alongside E-Means models, and made E-Means always use its built-in GPU memory cache.
+            - **Complete Windows AMD bundle** — now includes all required AMD math library files out of the box (no manual setup or extra env vars).
+            - **Now supports `NemoChonk-Nano-95B-A7B-Preview`** (plus `Qwen4-35B-A3B` and `Inkling-2-Mini`).
 
-            Prebuilt self-contained `llama.cpp` binaries with native **E-Means** GPU kernels for **AMD and NVIDIA** (plus CPU fallback) across all 8 formats (`EM1D_Q3/Q4/Q5/Q6/Q8`, `EM2D_K8/K16/K32`). Standard GPU drivers only — no CUDA Toolkit or ROCm SDK install required.
+            Prebuilt self-contained `llama.cpp` binaries for **AMD and NVIDIA** (plus CPU fallback). Standard GPU drivers only — no CUDA Toolkit or ROCm SDK install required.
 
             ### Downloads
-            - **Windows NVIDIA (CUDA 12.4):** `llama-emeans-${{ steps.tag.outputs.name }}-win-cuda-12.4-x64.zip` *(binary: `.\llama-server.exe`)*
-            - **Windows AMD (ROCm / HIP):** `llama-emeans-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(binary: `.\bin\llama-server.exe`)*
-            - **Linux NVIDIA (Ubuntu CUDA 12.8):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-cuda-12.8-x64.tar.gz` *(binary: `./llama-server`)*
-            - **Linux AMD (Ubuntu ROCm / HIP):** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.gz` *(binary: `./llama-server`)*
+            - **Windows NVIDIA:** `llama-emeans-${{ steps.tag.outputs.name }}-win-cuda-12.4-x64.zip` *(binary: `.\llama-server.exe`)*
+            - **Windows AMD:** `llama-emeans-${{ steps.tag.outputs.name }}-win-rocm-x64.zip` *(binary: `.\bin\llama-server.exe`)*
+            - **Linux NVIDIA:** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-cuda-12.8-x64.tar.gz` *(binary: `./llama-server`)*
+            - **Linux AMD:** `llama-emeans-${{ steps.tag.outputs.name }}-ubuntu-rocm-x64.tar.gz` *(binary: `./llama-server`)*
 
             ### Supported Models (Hugging Face)
             - [**`olnnn/NemoChonk-Nano-95B-EMEANS`**](https://huggingface.co/olnnn/NemoChonk-Nano-95B-EMEANS) *(single `.gguf`)*
             - [**`olnnn/Qwen4-35B-A3B-EMEANS`**](https://huggingface.co/olnnn/Qwen4-35B-A3B-EMEANS) *(single `.gguf`)*
-            - [**`olnnn/Inkling-2-Mini-EMEANS`**](https://huggingface.co/olnnn/Inkling-2-Mini-EMEANS) *(`.emns` + metadata stub — requires `EMEANS_MODEL`, see its card)*
+            - [**`olnnn/Inkling-2-Mini-EMEANS`**](https://huggingface.co/olnnn/Inkling-2-Mini-EMEANS) *(`.emns` + metadata stub — see its card)*
 
             ### Quick Start (E-Means `.gguf`)
-            1. Extract the archive for your OS/GPU and download a model from **Supported Models** above.
-            2. Start `llama-server` *(swap binary path per **Downloads**; see each model card for 12 GB/offload flags)*:
+            1. Extract the download for your OS and GPU, and grab a model from **Supported Models** above.
+            2. Start `llama-server` *(swap binary path per **Downloads**; auto-fits VRAM on 12 GB+ GPUs)*:
                ```powershell
-               .\llama-server.exe -m <model>.gguf -c 32768 -ngl 99 -np 1 -fa on -ctk q4_0 -ctv q4_0 --fit off --jinja --port 8080
+               .\llama-server.exe -m <model>.gguf -ngl 99 -lm none -c 32768 -fa on -np 1 --port 8080
                ```
-            3. Open `http://127.0.0.1:8080` or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
+            3. Open `http://127.0.0.1:8080` or point any OpenAI-compatible app at `http://127.0.0.1:8080/v1`.

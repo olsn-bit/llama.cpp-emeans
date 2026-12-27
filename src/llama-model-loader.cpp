@@ -1473,7 +1473,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // avoid using a host buffer when using mmap
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if (use_mmap && !ggml_is_emeans_type(t_meta->type) && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
@@ -1580,10 +1580,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
             const bool is_t_moe_cacheable =
                 t_meta->ne[2] >= 16 && ggml_is_emeans_type(t_meta->type);
-            if (emeans_cache_ratio > 0.0 &&
-                is_t_moe_cacheable &&
-                !ggml_backend_buft_is_host(buft) &&
-                buft_dev != nullptr) {
+            if (is_t_moe_cacheable && buft_dev != nullptr &&
+                (emeans_cache_ratio > 0.0 || buft == ggml_backend_dev_host_buffer_type(buft_dev))) {
                 auto * host_buft = ggml_backend_dev_host_buffer_type(buft_dev);
                 if (host_buft != nullptr) {
                     const char * hname = ggml_backend_buft_name(host_buft);

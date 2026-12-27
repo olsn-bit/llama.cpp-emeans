@@ -370,6 +370,7 @@ static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, co
 
 static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
     return t->buffer != nullptr &&
+        !ggml_is_emeans_type(t->type) &&
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(t->buffer);
 }

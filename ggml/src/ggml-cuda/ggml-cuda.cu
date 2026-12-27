@@ -2416,6 +2416,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_emeans_try_mul_mat(ctx, src0, src1, dst)) {
         return false;
     }
+    if (ggml_is_emeans_type(src0->type)) {
+        GGML_ABORT("[emeans] unregistered E-Means tensor '%s' (%s, data=%p, buft=%s) in MUL_MAT",
+            src0->name, ggml_type_name(src0->type), src0->data,
+            src0->buffer ? ggml_backend_buffer_name(src0->buffer) : "null");
+    }
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
@@ -2577,6 +2582,11 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_cuda_emeans_try_mul_mat_id(ctx, dst)) {
         return false;
+    }
+    if (ggml_is_emeans_type(dst->src[0]->type)) {
+        GGML_ABORT("[emeans] unregistered E-Means tensor '%s' (%s, data=%p, buft=%s) in MUL_MAT_ID",
+            dst->src[0]->name, ggml_type_name(dst->src[0]->type), dst->src[0]->data,
+            dst->src[0]->buffer ? ggml_backend_buffer_name(dst->src[0]->buffer) : "null");
     }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
