@@ -1886,6 +1886,46 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 break;
             }
         }
+        // Large host-offloaded E-Means MoE models (>= 4 GiB 3D EM weights exceeding free GPU VRAM)
+        // avoid double-RAM mmap cache thrash and WDDM lock stalls by switching to parallel Direct I/O.
+        if (ml.use_mmap && !ml.no_alloc && !ml.files.empty() && !devices.empty()) {
+            size_t em_moe_bytes = 0;
+            size_t total_model_bytes = 0;
+            for (const auto & kv : ml.weights_map) {
+                const auto & w = kv.second;
+                if (w.is_oob || w.tensor == nullptr || kv.first == "per_layer_token_embd.weight") {
+                    continue;
+                }
+                const size_t nb = ggml_nbytes(w.tensor);
+                total_model_bytes += nb;
+                if (w.tensor->ne[2] >= 16 && ggml_is_emeans_type(w.tensor->type)) {
+                    em_moe_bytes += nb;
+                }
+            }
+            if (em_moe_bytes >= (4ULL << 30)) {
+                size_t total_gpu_free = 0;
+                for (const auto & dev : devices) {
+                    size_t dev_free = 0, dev_total = 0;
+                    ggml_backend_dev_memory(dev.dev, &dev_free, &dev_total);
+                    total_gpu_free += dev_free;
+                }
+                if (total_gpu_free == 0 || total_model_bytes + (2ULL << 30) > total_gpu_free) {
+                    ml.use_mmap = false;
+                    bool all_dio = true;
+                    for (auto & f : ml.files) {
+                        if (!f->enable_direct_io()) {
+                            all_dio = false;
+                        }
+                    }
+                    ml.use_direct_io = all_dio;
+                    LLAMA_LOG_INFO("%s: [emeans] auto-switched large offloaded MoE model (moe=%.1f GiB, model=%.1f GiB > free=%.1f GiB) to %s\n",
+                        __func__, em_moe_bytes / (1024.0 * 1024.0 * 1024.0),
+                        total_model_bytes / (1024.0 * 1024.0 * 1024.0),
+                        total_gpu_free / (1024.0 * 1024.0 * 1024.0),
+                        all_dio ? "Direct I/O" : "parallel buffered I/O");
+                }
+            }
+        }
     }
 
     // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
@@ -1901,7 +1941,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     const char * load_mode_name = params.load_mode == LLAMA_LOAD_MODE_AUTO
-        ? llama_load_mode_name(ml.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE)
+        ? llama_load_mode_name(ml.use_mmap ? LLAMA_LOAD_MODE_MMAP : (ml.use_direct_io ? LLAMA_LOAD_MODE_DIRECT_IO : LLAMA_LOAD_MODE_NONE))
         : llama_load_mode_name(params.load_mode);
 
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (load_mode = %s)\n",

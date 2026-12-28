@@ -372,12 +372,48 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     auto * mask = attn->self_attn_mask.raw;
     GGML_ASSERT(mask != nullptr);
     GGML_ASSERT(mask->ne[3] == streams && "NemoChonk DSA indexer requires kq_mask streams == key streams");
-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
-    cb(scores, "indexer_score", il);
-    auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+    const int64_t n_kv = keys->ne[2];
+    // Chunk query tokens so the [n_kv, nc, 1, streams] FP32 scores tensor stays <= 256 MiB (2^26 elems).
+    // At 256K -b 4096 this cuts indexer FP32 scratch from 4,096 MiB to 256 MiB with zero kernel changes.
+    constexpr int64_t k_max_score_elems = INT64_C(1) << 26;
+    const int64_t max_chunk = std::max<int64_t>(1, k_max_score_elems / std::max<int64_t>(1, n_kv * streams));
+    const int64_t chunk = std::min(tokens, max_chunk);
+
+    if (chunk >= tokens) {
+        auto * mask_f16 = mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+        auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights, mask_f16);
+        cb(scores, "indexer_score", il);
+        auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+        cb(indices, "indexer_top_k", il);
+        return build_top_k_mask(mask, indices, il);
+    }
+
+    // Materialize mask on GPU once so chunk views stay on GPU (avoids 8x CPU->GPU split copies and strided -np > 1 input copy bug).
+    if (mask_f16_gpu == nullptr) {
+        mask_f16_gpu = mask->type == GGML_TYPE_F16 ? ggml_cont(ctx0, mask) : ggml_cast(ctx0, mask, GGML_TYPE_F16);
+    }
+    std::vector<ggml_tensor *> parts;
+    for (int64_t t0 = 0; t0 < tokens; t0 += chunk) {
+        const int64_t nc = std::min(chunk, tokens - t0);
+        auto * qc = ggml_view_4d(ctx0, q, dim, heads, nc, streams, q->nb[1], q->nb[2], q->nb[3], t0 * q->nb[2]);
+        auto * wc = ggml_view_4d(ctx0, weights, heads, nc, 1, streams, weights->nb[1], weights->nb[2], weights->nb[3], t0 * weights->nb[1]);
+        auto * mc = ggml_view_4d(ctx0, mask_f16_gpu, mask_f16_gpu->ne[0], nc, 1, streams, mask_f16_gpu->nb[1], mask_f16_gpu->nb[2], mask_f16_gpu->nb[3], t0 * mask_f16_gpu->nb[1]);
+        auto * sc = ggml_lightning_indexer(ctx0, qc, keys, wc, mc);
+        auto * idx = ggml_top_k(ctx0, sc, hparams.indexer_top_k);
+        // Force chunk evaluation immediately so sc memory is reused by the next chunk.
+        ggml_build_forward_expand(gf, idx);
+        parts.push_back(idx);
+    }
+    while (parts.size() > 1) {
+        std::vector<ggml_tensor *> next;
+        for (size_t i = 0; i < parts.size(); i += 2) {
+            next.push_back(i + 1 < parts.size() ? ggml_concat(ctx0, parts[i], parts[i + 1], 1) : parts[i]);
+        }
+        parts.swap(next);
+    }
+    auto * indices = parts[0];
     cb(indices, "indexer_top_k", il);
-    return build_top_k_mask(mask, indices, il);
+    return build_top_k_mask(mask->type == GGML_TYPE_F16 ? mask_f16_gpu : mask, indices, il);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il) {

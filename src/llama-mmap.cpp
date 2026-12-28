@@ -427,6 +427,12 @@ struct llama_file::impl {
 
             size = file_stats.st_size;
             alignment = file_stats.st_blksize;
+            if (alignment <= 1 || (alignment & (alignment - 1)) != 0) {
+                close(fd);
+                fd = -1;
+                alignment = 1;
+                return false;
+            }
 
             off_t ret = lseek(fd, 0, SEEK_SET);
             if (ret == -1) {
@@ -653,6 +659,40 @@ size_t llama_file::size() const { return pimpl->size; }
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
 
+bool llama_file::enable_direct_io() {
+    if (pimpl->has_direct_io()) {
+        return true;
+    }
+    if (!pimpl->owns_fp) {
+        return false;
+    }
+#ifdef _WIN32
+    if (pimpl->fp_win32 == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD error = ERROR_SUCCESS;
+    if (!pimpl->init_direct_io(error)) {
+        LLAMA_LOG_WARN("%s: failed to enable unbuffered I/O for '%s': %s. Falling back to buffered I/O\n",
+                       __func__, pimpl->fname.c_str(), llama_file::impl::GetErrorMessageWin32(error).c_str());
+        return false;
+    }
+    return true;
+#elif defined(__linux__)
+    if (!pimpl->init_fd()) {
+        LLAMA_LOG_WARN("%s: failed to enable O_DIRECT for '%s'. Falling back to buffered I/O\n",
+                       __func__, pimpl->fname.c_str());
+        return false;
+    }
+    if (pimpl->fp && pimpl->owns_fp) {
+        std::fclose(pimpl->fp);
+        pimpl->fp = nullptr;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 const char * llama_file::path() const { return pimpl->fname.c_str(); }
 
 int llama_file::file_id() const {
@@ -711,17 +751,22 @@ struct llama_file::thread_reader::impl {
                     llama_file::impl::GetErrorMessageWin32(GetLastError()).c_str()));
             }
         }
-        if (use_direct) {
-            scratch_size = (std::max<size_t>(req_scratch, alignment) + alignment - 1) & ~(alignment - 1);
-            scratch = _aligned_malloc(scratch_size, std::max<size_t>(alignment, 4096));
-            if (!scratch) { CloseHandle(h); h = INVALID_HANDLE_VALUE; throw std::bad_alloc(); }
-        }
 #else
         fd = file.file_id();
+#endif
         if (use_direct) {
+            // Allocated lazily on first unaligned slice so zero-copy aligned reads avoid wasting RAM.
             scratch_size = (std::max<size_t>(req_scratch, alignment) + alignment - 1) & ~(alignment - 1);
-            if (posix_memalign(&scratch, alignment, scratch_size) != 0) { throw std::bad_alloc(); }
         }
+    }
+
+    void ensure_scratch() {
+        if (scratch) { return; }
+#ifdef _WIN32
+        scratch = _aligned_malloc(scratch_size, std::max<size_t>(alignment, 4096));
+        if (!scratch) { throw std::bad_alloc(); }
+#else
+        if (posix_memalign(&scratch, alignment, scratch_size) != 0) { throw std::bad_alloc(); }
 #endif
     }
 
@@ -784,6 +829,19 @@ struct llama_file::thread_reader::impl {
             read_os(offset, dest, len, false);
             return;
         }
+        // Zero-copy fast path when offset, length, and destination are all sector-aligned.
+        // Fall back to aligned bounce scratch if the OS rejects direct I/O into a GPU-mapped pinned buffer.
+        if ((offset & (alignment - 1)) == 0 &&
+            (len    & (alignment - 1)) == 0 &&
+            (reinterpret_cast<uintptr_t>(dest) & (alignment - 1)) == 0) {
+            try {
+                read_os(offset, dest, len, false);
+                return;
+            } catch (const std::exception &) {
+                // fall through to scratch bounce path
+            }
+        }
+        ensure_scratch();
         const size_t aligned_off = offset & ~(alignment - 1);
         size_t skip   = offset - aligned_off;
         size_t copied = 0;

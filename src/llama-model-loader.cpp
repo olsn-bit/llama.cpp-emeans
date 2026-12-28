@@ -1489,9 +1489,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // avoid using a GPU-mapped host buffer when using mmap or Direct I/O (keeps token_embd in cached CPU RAM for fast prefill)
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && !ggml_is_emeans_type(t_meta->type) && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if ((use_mmap || use_direct_io) && !ggml_is_emeans_type(t_meta->type) && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
@@ -2102,10 +2102,11 @@ bool llama_model_loader::load_all_data(
         });
     }
 
-    // Parallel 16 MiB sliced I/O for host-resident tensors when !use_mmap (-lm dio / -lm none).
+    // Parallel 32 MiB sliced I/O for host-resident tensors when !use_mmap (-lm dio / -lm none).
     if (!use_mmap && !files.empty()) {
         struct host_read_job { uint16_t file_idx; size_t file_offset; uint8_t * dest; size_t len; };
-        constexpr size_t k_slice = 16 * 1024 * 1024;
+        constexpr size_t k_slice = 32 * 1024 * 1024;
+        constexpr size_t k_direct_scratch = k_slice;
         std::vector<host_read_job> jobs;
         std::vector<ggml_tensor *> host_tensors, remaining;
         remaining.reserve(tensors.size());
@@ -2147,7 +2148,7 @@ bool llama_model_loader::load_all_data(
                         if (idx >= jobs.size()) { break; }
                         const auto & j = jobs[idx];
                         if (!readers[j.file_idx]) {
-                            readers[j.file_idx] = std::make_unique<llama_file::thread_reader>(*files.at(j.file_idx), k_slice);
+                            readers[j.file_idx] = std::make_unique<llama_file::thread_reader>(*files.at(j.file_idx), k_direct_scratch);
                         }
                         readers[j.file_idx]->read_at(j.file_offset, j.dest, j.len);
                         const size_t cur_done = bytes_done.fetch_add(j.len, std::memory_order_relaxed) + j.len;

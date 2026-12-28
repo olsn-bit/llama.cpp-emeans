@@ -40,6 +40,7 @@ struct llama_file {
     size_t read_alignment() const;
     const char * path() const;
     bool has_direct_io() const;
+    bool enable_direct_io();
 
     // Per-thread reader for parallel positioned reads (uses independent FILE_FLAG_NO_BUFFERING
     // handles on Windows and lock-free pread() on POSIX with a reusable aligned scratch buffer).

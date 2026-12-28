@@ -477,11 +477,10 @@ jobs:
           files: release/*
           body: |
             ### What's New in `${{ steps.tag.outputs.name }}`
-            * Much faster prompt processing on AMD RX 6700 XT 12 GB with async double buffered expert streaming, tiny F32 GEMM, and faster concat: NemoChonk 95B `EM-SMP` reaches `+417%` (`5.17x`) at `-b 4096` and `+179%` (`2.79x`) at `-b 512`, and Qwen4 35B reaches `+69%` (`1.69x`) at `-b 4096` and `+17%` at `-b 512` with exact output parity.
-            * Context aware automatic VRAM reserve keeps 128K prompts from spilling into shared RAM on 12 GB GPUs, and prints one clear warning when staging headroom is tight.
-            * Restored `.emns` and metadata stub GGUF loading via `EMEANS_MODEL` with no changes to normal single file `.gguf` loading.
-            * Optional `155 MiB` `NemoChonk-Nano-95B-LAD-Mini-Q4_0.gguf` draft head for `<=12 GB` GPUs (no `-cmoed` needed; `+2.6%` avg chat speed and `+19.4%` on math/reasoning vs no draft on RX 6700 XT).
-            * Windows AMD (`win-rocm`) targets 9 consumer RDNA 2 to RDNA 4 and Strix Halo GPUs (`gfx1030` to `gfx1032`, `gfx1100` to `gfx1102`, `gfx1151`, `gfx1200`, `gfx1201`) for faster, leaner builds.
+            * **Up to `3.94x` faster cold model loading by default (no `-lm` flag needed):** Large offloaded E-Means MoE models automatically switch from `mmap` to parallel Direct I/O (`32 MiB` slices, `8` threads, sector-aligned zero-copy fast path, lazy bounce buffer, cached-CPU `token_embd`). On RX 6700 XT, NemoChonk 95B `EM-SMP` drops from `121.6 s` → `30.9 s` (`EM-Compact` `~28.4 s`) while beating `mmap` on both prompt processing (`+16.6%`) and decode (`+1.7%`).
+            * **Fast `128K–256K` prefill on 12 GB GPUs:** Chunked NemoChonk DSA indexer (`mask_f16_gpu` cached once on GPU, FP32 scores capped `<= 256 MiB`) frees `1.86 GiB` of compute VRAM at `256K -b 4096` (`6,756` → `4,896 MiB`) and fixes multi-stream `-np > 1` strided mask copying. On RX 6700 XT 12 GB (`0` flags): `EM-SMP 128K -b 4096` hits `605 t/s` pp / `29.1 t/s` tg, `EM-SMP 256K -b 4096` hits `526 t/s` pp / `28.6 t/s` tg, and `EM-Compact 256K -b 4096` hits `536 t/s` pp / `29.6 t/s` tg (`2.55–3.60x` faster `pp` than `-b 512`).
+            * Includes all `v0.6.3.1` improvements: async double-buffered MoE prefill DMA, context-aware automatic VRAM reserve, `.emns` + stub GGUF loading via `EMEANS_MODEL`, and 9-target consumer Windows AMD (`win-rocm`) builds (`gfx1030`–`gfx1032`, `gfx1100`–`gfx1102`, `gfx1151`, `gfx1200`, `gfx1201`).
+            * Cross-platform hardened: Linux `O_DIRECT` alignment/fd-leak guards, safe zero-copy fallback to scratch on pinned buffers, `+2 GiB` reserve headroom for auto-`dio` detection (skips CPU-only `per_layer_token_embd.weight`), and zero PC-specific hardcoding.
 
             Prebuilt `llama.cpp` binaries for **AMD and NVIDIA** (plus CPU fallback). Standard GPU drivers only for Windows AMD, Windows NVIDIA, and Linux NVIDIA. **Linux AMD requires a system ROCm 10.2 install.**
 
@@ -500,6 +499,6 @@ jobs:
             1. Extract the download for your OS and GPU, and grab a model from **Supported Models** above.
             2. Start `llama-server` *(swap binary path per **Downloads**; auto-fits VRAM on 12 GB+ GPUs)*:
                ```powershell
-               .\llama-server.exe -m <model>.gguf -ngl 99 -lm none -c 32768 -fa on -np 1 --port 8080
+               .\llama-server.exe -m <model>.gguf -ngl 99 -c 32768 -fa on -np 1 --port 8080
                ```
             3. Open `http://127.0.0.1:8080` or point any OpenAI-compatible app at `http://127.0.0.1:8080/v1`.
