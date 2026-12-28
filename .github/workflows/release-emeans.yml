@@ -132,7 +132,7 @@ jobs:
     runs-on: windows-2022
     env:
       ROCM_VERSION: '10.2.0'
-      GPU_TARGETS: 'gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201'
+      GPU_TARGETS: 'gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1151;gfx1200;gfx1201'
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -477,12 +477,11 @@ jobs:
           files: release/*
           body: |
             ### What's New in `${{ steps.tag.outputs.name }}`
-            - **Out-of-the-box 12 GB GPU memory fitting** — lowered the minimum expert cache ratio floor to `0.05` and excluded host-resident token embeddings from the VRAM budget calculation.
-            - **Faster 2-matrix MoE decoding (`NemoChonk`)** — shared resolve + batched cold-fill across `up` and `down` projections halves per-layer dispatch overhead, and multi-turn prefill stays synchronized with the active cache table.
-            - **Compact speculative draft support (`NemoChonk`)** — supports lightweight dense-FFN draft heads and target-shared embeddings/output heads to cut draft memory dramatically.
-            - **Stability fixes** — fixed pruned-model device remap pointer handling, dense Hadamard rotation dispatch, and empty `get_rows` launches.
-            - **Fixed Windows NVIDIA runtime packaging** — now properly bundles `cudart64_12.dll`, `cublas64_12.dll`, and `cublasLt64_12.dll` (upgraded to CUDA 12.8 with compressed device binaries).
-            - **Much smaller downloads** — upgraded AMD builds to ROCm 10.2 with compressed GPU binaries, trimmed unused math tables and extra CLI tools, and switched Linux archives to `.tar.zst`.
+            * Much faster prompt processing on AMD RX 6700 XT 12 GB with async double buffered expert streaming, tiny F32 GEMM, and faster concat: NemoChonk 95B `EM-SMP` reaches `+417%` (`5.17x`) at `-b 4096` and `+179%` (`2.79x`) at `-b 512`, and Qwen4 35B reaches `+69%` (`1.69x`) at `-b 4096` and `+17%` at `-b 512` with exact output parity.
+            * Context aware automatic VRAM reserve keeps 128K prompts from spilling into shared RAM on 12 GB GPUs, and prints one clear warning when staging headroom is tight.
+            * Restored `.emns` and metadata stub GGUF loading via `EMEANS_MODEL` with no changes to normal single file `.gguf` loading.
+            * Optional `155 MiB` `NemoChonk-Nano-95B-LAD-Mini-Q4_0.gguf` draft head for `<=12 GB` GPUs (no `-cmoed` needed; `+2.6%` avg chat speed and `+19.4%` on math/reasoning vs no draft on RX 6700 XT).
+            * Windows AMD (`win-rocm`) targets 9 consumer RDNA 2 to RDNA 4 and Strix Halo GPUs (`gfx1030` to `gfx1032`, `gfx1100` to `gfx1102`, `gfx1151`, `gfx1200`, `gfx1201`) for faster, leaner builds.
 
             Prebuilt `llama.cpp` binaries for **AMD and NVIDIA** (plus CPU fallback). Standard GPU drivers only for Windows AMD, Windows NVIDIA, and Linux NVIDIA. **Linux AMD requires a system ROCm 10.2 install.**
 

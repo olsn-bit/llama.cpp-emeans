@@ -1060,6 +1060,9 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
+// compute safe n_ctx + n_ubatch aware VRAM reserve (MiB) for E-Means GPU-LRU auto-fit
+uint32_t common_emeans_auto_vram_reserve_mib(uint32_t n_ctx, uint32_t n_ubatch, size_t non_weight_bytes);
+
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
 

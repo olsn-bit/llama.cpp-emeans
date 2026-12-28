@@ -248,6 +248,8 @@ struct EmPrefillCtx {
                 const size_t cap_est = (buf_bytes + 4095) & ~(size_t)4095;
                 const size_t min_free = cap_est * 2 + (256ULL * 1024 * 1024);
                 if (free_b < min_free) {
+                    fprintf(stderr, "[emeans-prefill] WARN: VRAM headroom tight (free=%.0f MiB < need=%.0f MiB for chunk=%.0f MiB x2 + 256 MiB); falling back to stock prefill path (mode=0)\n",
+                            (double)free_b / (1024.0 * 1024.0), (double)min_free / (1024.0 * 1024.0), (double)cap_est / (1024.0 * 1024.0));
                     init_failed = true;
                     return false;
                 }

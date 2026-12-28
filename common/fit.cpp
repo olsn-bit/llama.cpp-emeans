@@ -261,6 +261,12 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
+static size_t g_last_max_non_weight_bytes = 0;
+
+size_t common_fit_get_last_max_non_weight_bytes() {
+    return g_last_max_non_weight_bytes;
+}
+
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
@@ -366,6 +372,17 @@ static void common_params_fit_impl(
     add_extra_memory(dmds_full);
 
     const size_t nd = devs.size(); // number of devices
+
+    {
+        size_t max_nw = 0;
+        for (size_t id = 0; id < nd; id++) {
+            const int64_t nw = dmds_full[id].mb.context + dmds_full[id].mb.compute;
+            if (nw > 0 && size_t(nw) > max_nw) {
+                max_nw = size_t(nw);
+            }
+        }
+        g_last_max_non_weight_bytes = max_nw;
+    }
 
     std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
     margins.reserve(nd);

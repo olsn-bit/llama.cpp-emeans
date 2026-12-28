@@ -2101,7 +2101,54 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
+                const char * emns_env = std::getenv("EMEANS_MODEL");
+                bool emns_bound_any = false;
+                if (emns_env && emns_env[0] && arch != LLM_ARCH_DFLASH) {
+                    ggml_backend_buffer_type_t emns_gpu_buft = !ggml_backend_buft_is_host(buft) ? buft : nullptr;
+                    if (emns_gpu_buft == nullptr && ml.has_oob_weights && n_gpu_layers > 0) {
+                        ggml_backend_dev_t gpu_dev = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) ? dev : nullptr;
+                        if (!gpu_dev) {
+                            for (const auto & d : devices) {
+                                if (d.dev && ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                                    gpu_dev = d.dev;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!gpu_dev) {
+                            gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                        }
+                        if (gpu_dev) {
+                            emns_gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+                        }
+                    }
+                    if (emns_gpu_buft != nullptr) {
+                        auto & em_api = llama_emeans_api::get();
+                        if (em_api.ok() && em_api.init(emns_env)) {
+                            ggml_backend_buffer_t stub_buf = em_api.get_buf(emns_gpu_buft);
+                            if (stub_buf) {
+                                int n_bound = 0;
+                                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                                    if (t->data != nullptr) continue;
+                                    void * stub_ptr = em_api.bind(t->name, t->ne[0], t->ne[1], t->ne[2]);
+                                    if (stub_ptr) {
+                                        t->data   = stub_ptr;
+                                        t->buffer = stub_buf;
+                                        n_bound++;
+                                    }
+                                }
+                                if (n_bound > 0) {
+                                    emns_bound_any = true;
+                                    LLAMA_LOG_INFO("%s: [emeans] bound %d tensors directly to .emns VRAM (0 MiB GGUF VRAM)\n", __func__, n_bound);
+                                }
+                            }
+                        }
+                    }
+                }
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                if (buf == nullptr && emns_bound_any) {
+                    buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0);
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
@@ -2302,6 +2349,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             LLAMA_LOG_INFO("%s: [emeans] registered %d native GGUF E-Means tensors (%zu Hadamard-rotated)\n",
                 __func__, n_registered, hadamard_set.size());
+        }
+    }
+
+    if (const char * emns_env_sc = std::getenv("EMEANS_MODEL"); emns_env_sc && emns_env_sc[0]) {
+        auto & em_api = llama_emeans_api::get();
+        if (em_api.ok()) {
+            for (auto * map : { &w_scales.scale, &w_scales.input_scale }) {
+                for (auto it = map->begin(); it != map->end(); ) {
+                    if (it->first && em_api.is_stub(it->first->data)) {
+                        it = map->erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
         }
     }
 

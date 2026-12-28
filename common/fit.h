@@ -38,6 +38,9 @@ common_params_fit_status common_fit_params(
        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
+// max per-device non-weight memory (context/KV/RS + compute bytes) measured by the most recent common_fit_params() call
+size_t common_fit_get_last_max_non_weight_bytes();
+
 // print estimated memory to stdout
 void common_fit_print(
      const std::vector<std::string> & paths_model,

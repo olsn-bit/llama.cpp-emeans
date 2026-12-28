@@ -1239,6 +1239,36 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+uint32_t common_emeans_auto_vram_reserve_mib(uint32_t n_ctx, uint32_t n_ubatch, size_t non_weight_bytes) {
+    const uint32_t extra_ub  = (n_ubatch > 512) ? (n_ubatch - 512) / 2 : 0u;
+    const uint32_t extra_ctx = (n_ctx > 32768) ? (n_ctx - 32768) / 64 : 0u;
+    const uint32_t res_heur  = std::min<uint32_t>(8192u, 2048u + extra_ub + extra_ctx);
+    if (non_weight_bytes == 0) {
+        return res_heur;
+    }
+    const uint64_t non_w_mib = (uint64_t(non_weight_bytes) + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL);
+    // Reserve measured non-weight VRAM (KV + indexer KV + RS + compute) + 1024 MiB headroom
+    // for double-buffered staging (d_buf[2]) and driver/desktop growth.
+    const uint64_t res_fit_mib = std::min<uint64_t>(16384ULL, non_w_mib + 1024ULL);
+    const uint32_t res_ub = std::min<uint32_t>(8192u, 2048u + extra_ub);
+    return std::max<uint32_t>(res_ub, (uint32_t) res_fit_mib);
+}
+
+static void common_set_emeans_auto_reserve_env(uint32_t n_ctx, uint32_t n_ubatch, size_t non_weight_bytes) {
+    const char * cur_res = getenv("EMEANS_VRAM_RESERVE_MIB");
+    if (cur_res && cur_res[0]) {
+        return; // explicit user override wins
+    }
+    const uint32_t res_mib = common_emeans_auto_vram_reserve_mib(n_ctx, n_ubatch, non_weight_bytes);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%u", res_mib);
+#ifdef _WIN32
+    _putenv_s("EMEANS_VRAM_RESERVE_AUTO_MIB", buf);
+#else
+    setenv("EMEANS_VRAM_RESERVE_AUTO_MIB", buf, 1);
+#endif
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
@@ -1275,6 +1305,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+
+    const size_t max_non_w = common_fit_get_last_max_non_weight_bytes();
+    if (max_non_w > 0) {
+        common_set_emeans_auto_reserve_env(cparams.n_ctx, cparams.n_ubatch, max_non_w);
+    }
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
@@ -1729,22 +1764,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.no_alloc                    = params.no_alloc;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
-    // Auto -ub-aware VRAM reserve for E-Means GPU-LRU auto-fit so larger ubatch
-    // compute buffers (-ub > 512) do not spill into WDDM shared RAM.
-    if (params.n_ubatch > 512) {
-        const char * cur_res = getenv("EMEANS_VRAM_RESERVE_MIB");
-        if (!cur_res || !cur_res[0]) {
-            const uint32_t extra = (params.n_ubatch - 512) / 2;
-            const uint32_t res_mib = std::min<uint32_t>(4608, 2048 + extra);
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%u", res_mib);
-#ifdef _WIN32
-            _putenv_s("EMEANS_VRAM_RESERVE_MIB", buf);
-#else
-            setenv("EMEANS_VRAM_RESERVE_MIB", buf, 0);
-#endif
-        }
-    }
+    // Auto n_ctx + n_ubatch aware VRAM reserve for E-Means GPU-LRU auto-fit.
+    // Sets EMEANS_VRAM_RESERVE_AUTO_MIB (leaving EMEANS_VRAM_RESERVE_MIB for explicit user overrides);
+    // common_fit_apply() refines this with measured KV + RS + compute bytes when --fit is active.
+    common_set_emeans_auto_reserve_env(params.n_ctx, params.n_ubatch, 0);
 
     return mparams;
 }

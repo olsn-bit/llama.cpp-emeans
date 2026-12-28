@@ -104,8 +104,23 @@ struct EmnsState {
     std::unordered_map<const void *, std::unique_ptr<EmTensor>> native_tensors;
     std::unordered_map<const void *, const EmTensor *> native_ptr_map;
     std::unordered_map<int, EmLayerTriple> layer_triples;
+
+    // .emns (EMNS0001) metadata-stub VRAM loader state
+    std::mutex emns_mtx;
+    bool emns_loaded = false;
+    std::string emns_loaded_path;
+    uint8_t * emns_d_blob = nullptr;
+    uint64_t emns_data_bytes = 0;
+    std::unordered_map<std::string, EmTensor> emns_tensors;
+    static constexpr size_t STUB_STRIDE = 64;
+    static constexpr size_t MAX_STUBS   = 2048;
+    ggml_backend_buffer_t stub_buf = nullptr;
+    uint8_t * stub_base = nullptr;
+    size_t stub_used = 0;
 };
 static EmnsState & emns_state() { static EmnsState s; return s; }
+
+#include "emeans-emns.cuh"
 
 extern "C" {
 
@@ -1076,6 +1091,11 @@ extern "C" {
 bool ggml_cuda_emeans_register_native(
         const char *, int, const void *, int64_t, int64_t, int64_t,
         const void *, const void *, int64_t, bool) { return false; }
+bool ggml_cuda_emeans_init(const char *) { return false; }
+ggml_backend_buffer_t ggml_cuda_emeans_get_stub_buffer(ggml_backend_buffer_type_t) { return nullptr; }
+void * ggml_cuda_emeans_bind_tensor(const char *, int64_t, int64_t, int64_t) { return nullptr; }
+bool ggml_cuda_emeans_is_stub(const void *) { return false; }
+size_t ggml_cuda_emeans_copy_raw_tensor(const char *, float *, size_t, int) { return 0; }
 }
 bool ggml_cuda_emeans_has(const ggml_tensor *) { return false; }
 bool ggml_cuda_emeans_is_cached(const ggml_tensor *) { return false; }
