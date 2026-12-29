@@ -1,23 +1,39 @@
 # llama.cpp-emeans
 
-Prebuilt and source-ready [`llama.cpp`](https://github.com/ggml-org/llama.cpp) inference engine with native **E-Means** quantization kernels for **AMD and NVIDIA** GPUs (plus CPU fallback).
+Prebuilt and source-ready [`llama.cpp`](https://github.com/ggml-org/llama.cpp) inference engine with native **E-Means** quantization kernels for **AMD (HIP/ROCm) and NVIDIA (CUDA)** GPUs, plus CPU fallback.
 
-- **Plug-and-play binaries:** Windows and Linux releases include GPU runtime libraries — standard GPU drivers only (no CUDA Toolkit or ROCm SDK install required).
-- **Automatic VRAM scaling:** Built-in GPU expert caching lets large Mixture-of-Experts models run smoothly on 12 GB–24 GB consumer GPUs as well as full-VRAM workstations.
+- **Mostly plug-and-play binaries:** Windows AMD, Windows NVIDIA, and Linux NVIDIA releases bundle GPU runtime libraries (standard GPU drivers only — no SDK install). **Linux AMD requires a system ROCm 10.2 install.**
+- **Automatic VRAM scaling & parallel Direct I/O:** Built-in GPU expert caching and automatic Direct I/O loading (`32 MiB` slices, `8` threads) let large Mixture-of-Experts models run cleanly at long context on 12 GB–24 GB consumer GPUs as well as full-VRAM workstations.
+- **Broad consumer AMD coverage (`win-rocm`):** Built for `gfx1030`–`gfx1032`, `gfx1100`–`gfx1102`, `gfx1151`, `gfx1200`, and `gfx1201`.
 - **Standard OpenAI-compatible API:** Works out of the box with the built-in web UI, Open WebUI, Cline, OpenCode, `pi`, and any OpenAI-compatible client.
+
+---
+
+## Headline Results (`v0.6.4-emeans`, RX 6700 XT 12 GB)
+
+Run directly with zero manual offload flags (`NemoChonk-Nano-95B`):
+
+| Quant | Context / Batch | Prompt (`pp`) | Decode (`tg`) | Cold Load |
+| --- | --- | --- | --- | --- |
+| `EM-SMP` | `128K -b 4096` | `605 t/s` | `29.1 t/s` | `30.9 s` *(down from `121.6 s` `mmap` — `3.94x`)* |
+| `EM-SMP` | `256K -b 4096` | `526 t/s` | `28.6 t/s` | `30.9 s` |
+| `EM-Compact` | `256K -b 4096` | `536 t/s` | `29.6 t/s` | `~28.4 s` |
+
+- Chunked DSA indexer frees `1.86 GiB` of compute VRAM at `256K -b 4096` (`6,756` → `4,896 MiB`).
+- Auto Direct I/O beats `mmap` on both prompt processing (`+16.6%`) and decode (`+1.7%`).
 
 ---
 
 ## Download Latest Release
 
-Get the latest prebuilt archive from **[GitHub Releases (`v0.6.1-emeans`)](https://github.com/olsn-bit/llama.cpp-emeans/releases/latest)**:
+Get the latest prebuilt archive from **[GitHub Releases (`v0.6.4-emeans`)](https://github.com/olsn-bit/llama.cpp-emeans/releases/latest)**:
 
-| OS | GPU | Archive | Server Binary |
-| --- | --- | --- | --- |
-| Windows (x64) | **NVIDIA** | `llama-emeans-v0.6.1-emeans-win-cuda-12.4-x64.zip` | `.\llama-server.exe` |
-| Windows (x64) | **AMD** | `llama-emeans-v0.6.1-emeans-win-rocm-x64.zip` | `.\bin\llama-server.exe` |
-| Linux (x64) | **NVIDIA** | `llama-emeans-v0.6.1-emeans-ubuntu-cuda-12.8-x64.tar.gz` | `./llama-server` |
-| Linux (x64) | **AMD** | `llama-emeans-v0.6.1-emeans-ubuntu-rocm-x64.tar.gz` | `./llama-server` |
+| OS | GPU | Archive | Runtime | Server Binary |
+| --- | --- | --- | --- | --- |
+| Windows (x64) | **NVIDIA** | `llama-emeans-v0.6.4-emeans-win-cuda-12.8-x64.zip` | Self-contained | `.\llama-server.exe` |
+| Windows (x64) | **AMD** | `llama-emeans-v0.6.4-emeans-win-rocm-x64.zip` | Self-contained | `.\bin\llama-server.exe` |
+| Linux (x64) | **NVIDIA** | `llama-emeans-v0.6.4-emeans-ubuntu-cuda-12.8-x64.tar.zst` | Self-contained | `./llama-server` |
+| Linux (x64) | **AMD** | `llama-emeans-v0.6.4-emeans-ubuntu-rocm-x64.tar.zst` | System ROCm 10.2 | `./llama-server` |
 
 ---
 
@@ -34,12 +50,12 @@ Get the latest prebuilt archive from **[GitHub Releases (`v0.6.1-emeans`)](https
 ## Quick Start
 
 1. Download and extract the release archive for your OS and GPU.
-2. Download a `.gguf` model from **Supported Models** above.
-3. Launch `llama-server` *(swap binary path per the Downloads table; see each model card for tight-VRAM or vision flags)*:
+2. Download a `.gguf` model from **Supported Models** above *(for `Inkling-2-Mini`, see its card for `.emns` + `EMEANS_MODEL`)*.
+3. Launch `llama-server` *(swap binary path per the Downloads table; auto-fits VRAM on 12 GB+ GPUs)*:
 
 ```bash
 # Linux (or .\llama-server.exe / .\bin\llama-server.exe on Windows)
-./llama-server -m <model>.gguf -ngl 99 -c 32768 -fa on --port 8080
+./llama-server -m <model>.gguf -ngl 99 -c 32768 -fa on -np 1 --port 8080
 ```
 
 4. Open **`http://127.0.0.1:8080`** in your browser, or point any OpenAI-compatible client at **`http://127.0.0.1:8080/v1`**.
