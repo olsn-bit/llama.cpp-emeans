@@ -1,6 +1,6 @@
-# llama.cpp-emeans
+# Roland (`llama.cpp-emeans`)
 
-Prebuilt and source-ready [`llama.cpp`](https://github.com/ggml-org/llama.cpp) inference engine with native **E-Means** quantization kernels for **AMD (HIP/ROCm) and NVIDIA (CUDA)** GPUs, plus CPU fallback.
+**Roland** is a prebuilt and source-ready [`llama.cpp`](https://github.com/ggml-org/llama.cpp) inference engine fork featuring native **E-Means** quantization kernels for **AMD (HIP/ROCm) and NVIDIA (CUDA)** GPUs, plus CPU fallback. *(Repository URL remains `llama.cpp-emeans` so existing release links keep working.)*
 
 - **Mostly plug-and-play binaries:** Windows AMD, Windows NVIDIA, and Linux NVIDIA releases bundle GPU runtime libraries (standard GPU drivers only — no SDK install). **Linux AMD requires a system ROCm 10.2 install.**
 - **Automatic VRAM scaling & parallel Direct I/O:** Built-in GPU expert caching and automatic Direct I/O loading (`32 MiB` slices, `8` threads) let large Mixture-of-Experts models run cleanly at long context on 12 GB–24 GB consumer GPUs as well as full-VRAM workstations.
