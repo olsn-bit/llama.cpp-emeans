@@ -1570,7 +1570,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                             reserve = res_mib * 1024ULL * 1024ULL;
                         }
                     }
-                    if (total_model_bytes + reserve <= free_mem || moe_bytes == 0) {
+                    if (moe_bytes == 0) {
+                        LLAMA_LOG_INFO("llama_model_loader: [emeans] auto VRAM budget: dense model=%.0f MiB (moe=0), free=%.0f MiB (reserve=%.0f MiB) -> 100%% VRAM (no expert cache)\n",
+                            (double)total_model_bytes / (1024.0 * 1024.0), (double)free_mem / (1024.0 * 1024.0),
+                            (double)reserve / (1024.0 * 1024.0));
+                        emeans_cache_ratio = 0.0;
+                    } else if (total_model_bytes + reserve <= free_mem) {
                         LLAMA_LOG_INFO("llama_model_loader: [emeans] auto VRAM budget: model=%.0f MiB (dense=%.0f + moe=%.0f) fits in free=%.0f MiB (reserve=%.0f MiB) -> 100%% VRAM (cache OFF)\n",
                             (double)total_model_bytes / (1024.0 * 1024.0), (double)dense_bytes / (1024.0 * 1024.0),
                             (double)moe_bytes / (1024.0 * 1024.0), (double)free_mem / (1024.0 * 1024.0), (double)reserve / (1024.0 * 1024.0));

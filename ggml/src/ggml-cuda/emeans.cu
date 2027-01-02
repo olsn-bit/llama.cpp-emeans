@@ -591,14 +591,44 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                     ? std::min(P, (P + 63) / 64 + n_experts)
                     : std::min(P, (P + 15) / 16 + n_experts);
 
+                auto & pfx = em_prefill_ctx(ctx.device);
+                int eff_W = W;
+                if (pfx.init_done && pfx.active_W > 0 && pfx.active_W < eff_W) {
+                    eff_W = pfx.active_W;
+                }
+                {
+                    uint64_t per_exp_bytes = 0;
+                    for (int p = 0; p < 4; ++p) per_exp_bytes += (uint64_t)c.exp_bytes[p];
+                    const bool need_new_buf = !pfx.init_done ||
+                        (uint64_t)eff_W * per_exp_bytes > (uint64_t)pfx.d_buf_cap;
+                    size_t free_b = 0;
+                    if (need_new_buf && per_exp_bytes > 0) {
+                        size_t total_b = 0;
+                        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b > 0) {
+                            while (eff_W > 8 &&
+                                   ((uint64_t)eff_W * per_exp_bytes * 2 + EM_PF_HEADROOM_BYTES) > (uint64_t)free_b) {
+                                const int next_W = eff_W / 2;
+                                if (next_W < 8) break;
+                                eff_W = next_W;
+                            }
+                        }
+                    }
+                    if (eff_W < W && !pfx.shrink_logged) {
+                        pfx.shrink_logged = true;
+                        const uint64_t chunk = (uint64_t)eff_W * per_exp_bytes;
+                        fprintf(stderr, "[emeans-prefill] INFO: shrunk staging chunk W %d -> %d (free=%.0f MiB, chunk=%.0f MiB x2)\n",
+                                W, eff_W, (double)free_b / (1024.0 * 1024.0), (double)chunk / (1024.0 * 1024.0));
+                    }
+                }
+
                 uint64_t plane_off[4] = {};
                 uint64_t chunk_bytes = 0;
                 for (int p = 0; p < 4; ++p) {
                     plane_off[p] = chunk_bytes;
-                    chunk_bytes += (uint64_t)c.exp_bytes[p] * (uint64_t)W;
+                    chunk_bytes += (uint64_t)c.exp_bytes[p] * (uint64_t)eff_W;
                 }
-                auto & pfx = em_prefill_ctx(ctx.device);
                 if (pfx.ensure((size_t)chunk_bytes, (size_t)max_tiles)) {
+                    if (pfx.active_W == 0 || eff_W < pfx.active_W) pfx.active_W = eff_W;
                     ggml_cuda_pool_alloc<uint32_t> d_pairs(ctx.pool(), (size_t)P);
                     ggml_cuda_pool_alloc<uint2>    d_tiles(ctx.pool(), (size_t)max_tiles);
                     ggml_cuda_pool_alloc<int32_t>  d_nt(ctx.pool(), 1);
@@ -608,7 +638,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                             ids_ptr, d_pairs.get(), d_tiles.get(), d_nt.get(), nullptr,
                             n_tokens, n_used, n_experts, eff_ids_nb1);
                         em_prefill_partition_tiles_kernel<7><<<1, 256, 0, stream>>>(
-                            d_e2s_ptr, d_tiles.get(), d_nt.get(), n_experts, W,
+                            d_e2s_ptr, d_tiles.get(), d_nt.get(), n_experts, eff_W,
                             pfx.d_prefill_e2s, pfx.d_exp_seen, pfx.d_cold_exp, pfx.d_exp_chunk,
                             pfx.d_hot_tiles, pfx.d_cold_tiles, pfx.d_meta);
                     } else {
@@ -616,7 +646,7 @@ bool ggml_cuda_emeans_try_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tenso
                             ids_ptr, d_pairs.get(), d_tiles.get(), d_nt.get(),
                             n_tokens, n_used, n_experts, eff_ids_nb1);
                         em_prefill_partition_tiles_kernel<5><<<1, 256, 0, stream>>>(
-                            d_e2s_ptr, d_tiles.get(), d_nt.get(), n_experts, W,
+                            d_e2s_ptr, d_tiles.get(), d_nt.get(), n_experts, eff_W,
                             pfx.d_prefill_e2s, pfx.d_exp_seen, pfx.d_cold_exp, pfx.d_exp_chunk,
                             pfx.d_hot_tiles, pfx.d_cold_tiles, pfx.d_meta);
                     }

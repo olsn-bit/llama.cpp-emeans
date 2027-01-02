@@ -427,6 +427,15 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
 
     for (int n = 0; n < talloc->n_chunks; n++) {
         size_t chunk_size = talloc->chunks[n]->max_size;
+        // add slack so small graph growth does not free and realloc the whole compute buffer,
+        // which can demote it to shared RAM on NO_VMM GPUs
+        if (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE && chunk_size >= (64ULL << 20)) {
+            const size_t slack = (16ULL << 20);
+            const size_t max_size = ggml_backend_buft_get_max_size(buft);
+            if (chunk_size <= max_size && (max_size - chunk_size) >= slack) {
+                chunk_size += slack;
+            }
+        }
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);

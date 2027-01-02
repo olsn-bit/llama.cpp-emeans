@@ -1247,9 +1247,14 @@ uint32_t common_emeans_auto_vram_reserve_mib(uint32_t n_ctx, uint32_t n_ubatch, 
         return res_heur;
     }
     const uint64_t non_w_mib = (uint64_t(non_weight_bytes) + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL);
-    // Reserve measured non-weight VRAM (KV + indexer KV + RS + compute) + 1024 MiB headroom
-    // for double-buffered staging (d_buf[2]) and driver/desktop growth.
-    const uint64_t res_fit_mib = std::min<uint64_t>(16384ULL, non_w_mib + 1024ULL);
+    // Reserve measured non-weight VRAM (KV + indexer KV + RS + compute + optional draft) plus
+    // runtime/allocator/staging headroom (larger for -ub >= 2048 pool scratch and Windows WDDM).
+#ifdef _WIN32
+    const uint64_t base_headroom = (n_ubatch >= 2048) ? 2176ULL : 1408ULL;
+#else
+    const uint64_t base_headroom = (n_ubatch >= 2048) ? 1664ULL : 1024ULL;
+#endif
+    const uint64_t res_fit_mib = std::min<uint64_t>(16384ULL, non_w_mib + base_headroom);
     const uint32_t res_ub = std::min<uint32_t>(8192u, 2048u + extra_ub);
     return std::max<uint32_t>(res_ub, (uint32_t) res_fit_mib);
 }

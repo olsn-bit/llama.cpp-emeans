@@ -471,16 +471,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
-          name: "llama.cpp-emeans ${{ steps.tag.outputs.name }}"
+          name: "Roland ${{ steps.tag.outputs.name }}"
           draft: false
           prerelease: false
           files: release/*
           body: |
             ### What's New in `${{ steps.tag.outputs.name }}`
-            * **Up to `3.94x` faster cold model loading by default (no `-lm` flag needed):** Large offloaded E-Means MoE models automatically switch from `mmap` to parallel Direct I/O (`32 MiB` slices, `8` threads, sector-aligned zero-copy fast path, lazy bounce buffer, cached-CPU `token_embd`). On RX 6700 XT, NemoChonk 95B `EM-SMP` drops from `121.6 s` → `30.9 s` (`EM-Compact` `~28.4 s`) while beating `mmap` on both prompt processing (`+16.6%`) and decode (`+1.7%`).
-            * **Fast `128K–256K` prefill on 12 GB GPUs:** Chunked NemoChonk DSA indexer (`mask_f16_gpu` cached once on GPU, FP32 scores capped `<= 256 MiB`) frees `1.86 GiB` of compute VRAM at `256K -b 4096` (`6,756` → `4,896 MiB`) and fixes multi-stream `-np > 1` strided mask copying. On RX 6700 XT 12 GB (`0` flags): `EM-SMP 128K -b 4096` hits `605 t/s` pp / `29.1 t/s` tg, `EM-SMP 256K -b 4096` hits `526 t/s` pp / `28.6 t/s` tg, and `EM-Compact 256K -b 4096` hits `536 t/s` pp / `29.6 t/s` tg (`2.55–3.60x` faster `pp` than `-b 512`).
-            * Includes all `v0.6.3.1` improvements: async double-buffered MoE prefill DMA, context-aware automatic VRAM reserve, `.emns` + stub GGUF loading via `EMEANS_MODEL`, and 9-target consumer Windows AMD (`win-rocm`) builds (`gfx1030`–`gfx1032`, `gfx1100`–`gfx1102`, `gfx1151`, `gfx1200`, `gfx1201`).
-            * Cross-platform hardened: Linux `O_DIRECT` alignment/fd-leak guards, safe zero-copy fallback to scratch on pinned buffers, `+2 GiB` reserve headroom for auto-`dio` detection (skips CPU-only `per_layer_token_embd.weight`), and zero PC-specific hardcoding.
+            * **Up to `3.49x` faster prompt processing with draft models on 12 GB GPUs:** Fixes the huge slowdown when attaching a draft model (`-md`) on NemoChonk 95B `EM-SMP`. On RX 6700 XT 12 GB (`-c 32768 -b 4096 -ub 4096`), prompt speed with `NemoChonk-Nano-95B-LAD-Mini-Q4_0.gguf` jumps from `190.8 t/s` to `600.1 to 666.6 t/s` (`3.15x to 3.49x` faster) while decode reaches `32.3 to 32.8 t/s` with `63%` acceptance.
+            * **Cuts draft compute VRAM by `845 MiB` and keeps compute buffers in VRAM:** Default draft batching drops from `984 MiB` to `139 MiB`, and adding `16 MiB` of compute buffer slack stops Windows ROCm from spilling the main `1.68 GiB` compute buffer into shared system RAM after small graph growth (`2nd reserve` drops from `674 to 1,395 ms` down to `10.8 to 11.0 ms`).
+            * **Better automatic VRAM budgeting and repository hygiene:** Accounts for draft weights, adds dynamic staging chunk shrink (`64` down to `8`) when VRAM is tight, stops dense drafts from clearing the MoE cache setting, and adds `THIRD_PARTY_LICENSES.md` documenting MIT upstream attributions.
+            * **Keeps all `v0.6.4` gains:** Automatic parallel Direct I/O (`3.94x` faster cold loads), chunked `128K to 256K` prefill on 12 GB GPUs, and 9 target consumer Windows AMD builds.
 
             Prebuilt `llama.cpp` binaries for **AMD and NVIDIA** (plus CPU fallback). Standard GPU drivers only for Windows AMD, Windows NVIDIA, and Linux NVIDIA. **Linux AMD requires a system ROCm 10.2 install.**
 

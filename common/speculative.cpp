@@ -3542,13 +3542,6 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
 
-    if (params_spec.n_ubatch > 0) {
-        result.n_ubatch = params_spec.n_ubatch;
-    }
-
-    // the MoE cache is only used by the target context
-    result.moe_cache_size = 0;
-
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
     //       something like `struct common_speculative_type_props common_speculative_type_get_props(...);`
@@ -3560,6 +3553,25 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
+
+    if (params_spec.n_ubatch > 0) {
+        result.n_ubatch = params_spec.n_ubatch;
+    } else if (!has_block_draft && result.n_ubatch > 512) {
+        // draft decode processes one token per pass, cap the draft ubatch to avoid oversized compute buffers
+        result.n_ubatch = 512;
+    }
+    // the draft ubatch must hold at least one token per draft position and fit in n_batch
+    const int32_t n_ubatch_min = std::max<int32_t>(1, params_spec.n_max + 1);
+    if (result.n_ubatch < n_ubatch_min) {
+        result.n_ubatch = n_ubatch_min;
+    }
+    if (result.n_batch > 0 && result.n_ubatch > result.n_batch) {
+        result.n_ubatch = result.n_batch;
+    }
+
+    // the MoE cache is only used by the target context
+    result.moe_cache_size = 0;
+
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);

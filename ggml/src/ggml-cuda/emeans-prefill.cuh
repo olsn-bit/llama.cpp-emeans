@@ -61,6 +61,7 @@ static inline int em_prefill_gemm_mode() {
 }
 
 static constexpr int EM_PF_MAX_CHUNKS = 64; // 512 / 8 = 64 max chunks
+static constexpr size_t EM_PF_HEADROOM_BYTES = 256ULL * 1024 * 1024;
 
 struct EmPrefillMeta {
     int32_t n_hot_exp;
@@ -234,6 +235,9 @@ struct EmPrefillCtx {
 
     bool init_done = false;
     bool init_failed = false;
+    bool warn_logged = false;
+    bool shrink_logged = false;
+    int active_W = 0;
 
     // Ensures staging buffers and tile buffers are allocated.
     // Returns false (graceful fallback to stock path) if VRAM is tight/oversubscribed
@@ -246,10 +250,14 @@ struct EmPrefillCtx {
             size_t free_b = 0, total_b = 0;
             if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
                 const size_t cap_est = (buf_bytes + 4095) & ~(size_t)4095;
-                const size_t min_free = cap_est * 2 + (256ULL * 1024 * 1024);
+                const size_t min_free = cap_est * 2 + EM_PF_HEADROOM_BYTES;
                 if (free_b < min_free) {
-                    fprintf(stderr, "[emeans-prefill] WARN: VRAM headroom tight (free=%.0f MiB < need=%.0f MiB for chunk=%.0f MiB x2 + 256 MiB); falling back to stock prefill path (mode=0)\n",
-                            (double)free_b / (1024.0 * 1024.0), (double)min_free / (1024.0 * 1024.0), (double)cap_est / (1024.0 * 1024.0));
+                    if (!warn_logged) {
+                        warn_logged = true;
+                        fprintf(stderr, "[emeans-prefill] WARN: VRAM headroom tight (free=%.0f MiB < need=%.0f MiB for chunk=%.0f MiB x2 + %.0f MiB); falling back to stock prefill path (mode=0)\n",
+                                (double)free_b / (1024.0 * 1024.0), (double)min_free / (1024.0 * 1024.0), (double)cap_est / (1024.0 * 1024.0),
+                                (double)EM_PF_HEADROOM_BYTES / (1024.0 * 1024.0));
+                    }
                     init_failed = true;
                     return false;
                 }
@@ -277,8 +285,14 @@ struct EmPrefillCtx {
             const size_t cap = (buf_bytes + 4095) & ~(size_t)4095;
             size_t free_b = 0, total_b = 0;
             if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
-                const size_t extra_need = (cap > d_buf_cap) ? (cap - d_buf_cap) * 2 : 0;
-                if (free_b < extra_need + (192ULL * 1024 * 1024)) {
+                const size_t peak_need = cap * 2;
+                if (free_b < peak_need + (192ULL * 1024 * 1024)) {
+                    if (!warn_logged) {
+                        warn_logged = true;
+                        fprintf(stderr, "[emeans-prefill] WARN: VRAM headroom tight for staging resize (free=%.0f MiB < need=%.0f MiB for cap=%.0f MiB x2 + %.0f MiB); falling back to stock prefill path (mode=0)\n",
+                                (double)free_b / (1024.0 * 1024.0), (double)(peak_need + (192ULL * 1024 * 1024)) / (1024.0 * 1024.0), (double)cap / (1024.0 * 1024.0),
+                                (double)(192ULL * 1024 * 1024) / (1024.0 * 1024.0));
+                    }
                     return false;
                 }
             }

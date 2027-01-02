@@ -7,8 +7,10 @@
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <filesystem>
 #include <stdexcept>
 #include <cinttypes>
 #include <set>
@@ -291,6 +293,7 @@ static void common_params_fit_impl(
 
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
+    bool     extra_measure_failed = false;
 
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context it follows changes
@@ -320,6 +323,7 @@ static void common_params_fit_impl(
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
                 dmds_extra = dmds_t(devs.size() + 1);
                 n_ctx_extra = cparams->n_ctx;
+                extra_measure_failed = true;
                 return;
             }
 
@@ -376,9 +380,40 @@ static void common_params_fit_impl(
     {
         size_t max_nw = 0;
         for (size_t id = 0; id < nd; id++) {
-            const int64_t nw = dmds_full[id].mb.context + dmds_full[id].mb.compute;
+            int64_t nw = dmds_full[id].mb.context + dmds_full[id].mb.compute;
+            if (extra != nullptr && !extra_measure_failed && !extra->shares_model) {
+                // the extra context and compute are already part of dmds_full
+                nw += dmds_extra[id].mb.model;
+            }
             if (nw > 0 && size_t(nw) > max_nw) {
                 max_nw = size_t(nw);
+            }
+        }
+        if (extra != nullptr) {
+            // h_nextn_dev is allocated on the target context when draft-mtp is initialized
+            const size_t h_nextn_bytes = std::max<size_t>(
+                (size_t) extra->cparams->n_batch * 4096 * sizeof(float),
+                (size_t) 64 * (size_t) MiB);
+            max_nw += h_nextn_bytes;
+            if (extra_measure_failed) {
+                size_t files_bytes = 0;
+                if (!extra->shares_model) {
+                    for (const auto & path : extra->paths_model) {
+                        std::error_code ec;
+                        const std::uintmax_t size = std::filesystem::file_size(path, ec);
+                        if (!ec) {
+                            files_bytes += (size_t) size;
+                        }
+                    }
+                }
+                const size_t ctx_compute_bytes = (extra->cparams->n_ubatch <= 512 ? 256ULL : 1024ULL) * 1024 * 1024;
+                const size_t fallback_bytes = files_bytes + ctx_compute_bytes;
+                LOG_INF("%s: [emeans] extra-model fit fallback reserve: +%.0f MiB (files=%.0f MiB, ctx/compute=%.0f MiB, nextn=%.0f MiB)\n",
+                    __func__, (double) (fallback_bytes + h_nextn_bytes) / (1024.0 * 1024.0),
+                    (double) files_bytes / (1024.0 * 1024.0),
+                    (double) ctx_compute_bytes / (1024.0 * 1024.0),
+                    (double) h_nextn_bytes / (1024.0 * 1024.0));
+                max_nw += fallback_bytes;
             }
         }
         g_last_max_non_weight_bytes = max_nw;
